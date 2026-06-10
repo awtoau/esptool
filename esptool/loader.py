@@ -2094,6 +2094,21 @@ class ESPLoader:
         )
         self.hard_reset()
 
+    def jtag_system_reset(self):
+        """Full-system reset over the built-in USB-Serial/JTAG (ndmreset).
+
+        Base implementation: most chips have no usable RISC-V Debug Module over
+        USJ (Xtensa parts, UART bridges, chips without a built-in USJ), so warn
+        and fall back to a classic hard reset — mirroring how watchdog_reset()
+        degrades. RISC-V USJ targets (C3/C6/...) override this to actually drive
+        the JTAG reset; see targets/esp32c3.py and esptool/reset_jtag.py.
+        """
+        log.note(
+            f"JTAG system reset is not supported on {self.CHIP_NAME}, "
+            "attempting classic hard reset instead."
+        )
+        self.hard_reset()
+
 
 class StubMixin:
     """

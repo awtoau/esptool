@@ -403,10 +403,19 @@ def check_flash_size(esp: ESPLoader, address: int, size: int) -> None:
     "--after",
     "-a",
     type=ResetModeType(
-        ["hard-reset", "soft-reset", "no-reset", "no-reset-stub", "watchdog-reset"]
+        [
+            "hard-reset",
+            "soft-reset",
+            "no-reset",
+            "no-reset-stub",
+            "watchdog-reset",
+            "jtag-reset",
+        ]
     ),
     default=os.environ.get("ESPTOOL_AFTER", "hard-reset"),
-    help="Which reset to perform after operation is finished.",
+    help="Which reset to perform after operation is finished. "
+    "'jtag-reset' boots the app on ESP32-C6/RISC-V parts over USB-Serial/JTAG "
+    "via a JTAG ndmreset (requires the 'espjtag' package).",
 )
 @click.option(
     "--no-stub",

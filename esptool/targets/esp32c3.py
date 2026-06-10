@@ -251,6 +251,32 @@ class ESP32C3ROM(ESP32ROM):
         self.write_reg(self.RTC_CNTL_WDTWPROTECT_REG, 0)  # lock
         sleep(0.5)  # wait for reset to take effect
 
+    def jtag_system_reset(self):
+        """Full-system reset over the built-in USB-Serial/JTAG (ndmreset).
+
+        Over USJ, the RTS/DTR "hard reset" is a no-op and the C6 disables
+        watchdog-reset, so the chip stays in ROM download mode after a flash
+        (esptool #970). Pulsing the RISC-V Debug Module's ndmreset re-samples the
+        BOOT strap and boots the app. This override is inherited by C6/C5/H2
+        (all RISC-V parts sharing the USJ + Debug Module).
+
+        Only valid on the *built-in* USJ; on an external UART bridge there is no
+        JTAG interface, so fall back to the normal RTS hard reset. If the JTAG
+        reset can't be performed (espjtag/pyusb missing, device not claimable),
+        also fall back rather than failing the operation.
+        """
+        if not self.uses_usb_jtag_serial():
+            # External CP210x/FTDI UART bridge: no JTAG iface — RTS works here.
+            ESPLoader.hard_reset(self)
+            return
+        from ..reset_jtag import JTAGSystemReset, JTAGResetUnavailable
+
+        try:
+            JTAGSystemReset(self._port)()
+        except JTAGResetUnavailable as e:
+            log.warning(f"{e} Falling back to a classic hard reset.")
+            ESPLoader.hard_reset(self)
+
     def check_spi_connection(self, spi_connection):
         if not set(spi_connection).issubset(set(range(0, 22))):
             raise FatalError("SPI Pin numbers must be in the range 0-21.")

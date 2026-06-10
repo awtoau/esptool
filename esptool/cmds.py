@@ -2483,12 +2483,20 @@ def reset_chip(esp: ESPLoader, reset_mode: str = "hard-reset") -> None:
             ``"soft-reset"``: perform a soft reset,
             ``"no-reset"``: stay in bootloader,
             ``"no-reset-stub"``: stay in flasher stub,
-            ``"watchdog-reset"``: perform a hard reset utilizing a software watchdog.
+            ``"watchdog-reset"``: perform a hard reset utilizing a software watchdog,
+            ``"jtag-reset"``: perform a full-system reset over the built-in
+            USB-Serial/JTAG by pulsing the RISC-V Debug Module's ndmreset. This is
+            the reset that actually boots the app on the ESP32-C6 (and other RISC-V
+            parts) over USB-Serial/JTAG, where hard-reset is a no-op (esptool #970).
+            Falls back to a classic hard reset on chips/connections without a
+            usable JTAG interface.
             )
 
     """
     if reset_mode == "hard-reset":
         esp.hard_reset()
+    elif reset_mode == "jtag-reset":
+        esp.jtag_system_reset()
     elif reset_mode == "soft-reset":
         log.print("Soft resetting...")
         # flash_finish will trigger a soft reset
