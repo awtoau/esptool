@@ -21,6 +21,8 @@ CONFIG_OPTIONS = [
     "connect_attempts",
     "write_block_attempts",
     "reset_delay",
+    "usb_jtag_serial_reset_delay",
+    "usb_hard_reset_delay",
     "open_port_attempts",
     "custom_reset_sequence",
     "custom_hard_reset_sequence",

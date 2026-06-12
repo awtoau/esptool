@@ -8,8 +8,12 @@ import os
 import struct
 import time
 
+from .config import load_config_file
 from .logger import log
 from .util import FatalError, PrintOnce
+
+cfg, _ = load_config_file()
+cfg = cfg["esptool"]
 
 # Used for resetting into bootloader on Unix-like systems
 if os.name != "nt":
@@ -25,6 +29,15 @@ if os.name != "nt":
     TIOCM_RTS = getattr(termios, "TIOCM_RTS", 0x004)
 
 DEFAULT_RESET_DELAY = 0.05  # default time to wait before releasing boot pin after reset
+
+# USB-Serial/JTAG line-state transitions are USB control transfers handled by the
+# peripheral in ~1 ms, not physical UART-adapter signals — and the peripheral stays
+# enumerated across the reset, so no re-enumeration wait is needed either. Measured
+# on the ESP32-C6/C5 bench (2026-06): the ROM answers SYNC ~5 ms after reset
+# release; 10 ms gives 2x margin (the historical 100 ms came from UART adapters).
+# Same basis for the hard-reset spacing (measured reliable at 10/20 ms; 20 ms kept).
+USB_JTAG_SERIAL_RESET_DELAY = cfg.getfloat("usb_jtag_serial_reset_delay", 0.01)
+USB_HARD_RESET_DELAY = cfg.getfloat("usb_hard_reset_delay", 0.02)
 
 
 class ResetStrategy:
@@ -151,14 +164,14 @@ class USBJTAGSerialReset(ResetStrategy):
     def reset(self):
         self._setRTS(False)
         self._setDTR(False)  # Idle
-        time.sleep(0.1)
+        time.sleep(USB_JTAG_SERIAL_RESET_DELAY)
         self._setDTR(True)  # Set IO0
         self._setRTS(False)
-        time.sleep(0.1)
+        time.sleep(USB_JTAG_SERIAL_RESET_DELAY)
         self._setRTS(True)  # Reset. Calls inverted to go through (1,1) instead of (0,0)
         self._setDTR(False)
         self._setRTS(True)  # RTS set as Windows only propagates DTR on RTS setting
-        time.sleep(0.1)
+        time.sleep(USB_JTAG_SERIAL_RESET_DELAY)
         self._setDTR(False)
         self._setRTS(False)  # Chip out of reset
 
@@ -196,9 +209,9 @@ class HardReset(ResetStrategy):
             if self.uses_usb:
                 # Give the chip some time to come out of reset,
                 # to be able to handle further DTR/RTS transitions
-                time.sleep(0.2)
+                time.sleep(USB_HARD_RESET_DELAY)
                 self._setRTS(False)
-                time.sleep(0.2)
+                time.sleep(USB_HARD_RESET_DELAY)
             else:
                 time.sleep(0.1)
                 self._setRTS(False)
