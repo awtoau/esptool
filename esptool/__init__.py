@@ -726,6 +726,8 @@ def write_mem_cli(ctx, address, value, mask):
     multiple=True,
     help="Previously flashed file(s) to compare the to-be-flashed files with "
     "for fast reflashing. Use 'skip' to skip comparison for a specific file. "
+    "Use 'device' to compare against the current flash content via on-chip "
+    "MD5 instead — no previously flashed file needed. "
     "This list is zipped sequentially with the files being flashed.",
 )
 @click.option(
