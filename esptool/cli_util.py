@@ -282,23 +282,25 @@ class DiffWithType(click.Path):
     def get_metavar(
         self, param: click.Parameter | None, ctx: click.Context | None = None
     ):
-        return "<filename(s)> or 'skip'"
+        return "<filename(s)>, 'skip' or 'device'"
 
     def convert(
         self,
         value: str,
         param: click.Parameter | None,
         ctx: click.Context,
-    ) -> IO[bytes] | None:
-        # Handle special "skip" string
-        if value.lower() == "skip":
+    ) -> IO[bytes] | str | None:
+        # Handle special "skip" / "device" strings
+        if value.lower() in ("skip", "device"):
             # Check if a file with this name actually exists
             if os.path.exists(value):
                 raise click.BadParameter(
                     f"File named '{value}' exists, but this filename is not supported "
-                    "as it conflicts with the 'skip' keyword. Please rename the file."
+                    f"as it conflicts with the '{value.lower()}' keyword. "
+                    "Please rename the file."
                 )
-            return None
+            # "device": diff against live flash content via on-chip MD5
+            return None if value.lower() == "skip" else "device"
 
         # Validate path using parent class
         validated_path = super().convert(value, param, ctx)

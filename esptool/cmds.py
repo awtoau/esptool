@@ -535,6 +535,50 @@ def _diff_flash_regions(
             # Round down to sector start. Example: 0x1002 -> 0x1000.
             changed_sectors.add(flash_addr & ~(ESPLoader.FLASH_SECTOR_SIZE - 1))
 
+    return _sectors_to_regions(changed_sectors, new_image, start_address)
+
+
+def _diff_flash_regions_device(
+    esp: "ESPLoader",
+    new_image: bytes,
+    start_address: int,
+) -> list[tuple[int, bytes]]:
+    """
+    Diff new_image against the CURRENT flash content using the device itself:
+    per flash sector, ask the chip for an MD5 of that sector (SPI_FLASH_MD5)
+    and compare with the local MD5 of the same sector of new_image (0xFF-padded
+    at the tail, matching _diff_flash_regions semantics). No previously-flashed
+    image file is needed — the chip is the source of truth.
+
+    Returns the same sector-aligned write payloads as _diff_flash_regions.
+    """
+    if len(new_image) == 0:
+        return []
+    sec = ESPLoader.FLASH_SECTOR_SIZE
+    compare_len = div_roundup(len(new_image), sec) * sec
+    changed_sectors: set[int] = set()
+    log.print(
+        f"Comparing {compare_len // sec} sectors against device flash "
+        "(on-chip MD5)..."
+    )
+    for off in range(0, compare_len, sec):
+        chunk = new_image[off : off + sec]
+        if len(chunk) < sec:
+            chunk = chunk + b"\xff" * (sec - len(chunk))
+        local = hashlib.md5(chunk).hexdigest()
+        device = esp.flash_md5sum(start_address + off, sec)
+        if device != local:
+            changed_sectors.add((start_address + off) & ~(sec - 1))
+    return _sectors_to_regions(changed_sectors, new_image, start_address)
+
+
+def _sectors_to_regions(
+    changed_sectors: set[int],
+    new_image: bytes,
+    start_address: int,
+) -> list[tuple[int, bytes]]:
+    """Merge changed sectors into ranges and build sector-aligned 0xFF-padded
+    write payloads overlaying new_image (shared by both diff strategies)."""
     if not changed_sectors:
         return []
 
@@ -1227,8 +1271,13 @@ def write_flash(
     if diff_with:
         # Load diff data using get_bytes and preserve positional association.
         # If fewer diff_with files are provided than flashed files, the rest is None.
-        diff_loaded: list[bytes | None] = [
-            get_bytes(entry)[0] if entry is not None else None for entry in diff_with
+        # The "device" sentinel survives as a string: diff against live flash
+        # content via on-chip MD5 instead of an old image file.
+        diff_loaded: list[bytes | str | None] = [
+            entry if entry == "device"
+            else get_bytes(entry)[0] if entry is not None
+            else None
+            for entry in diff_with
         ]
         diff_loaded += [None] * (len(all_files_base) - len(diff_loaded))
         all_files = [
@@ -1262,16 +1311,23 @@ def write_flash(
             )
             diff_data = None
 
+        if diff_data == "device" and not esp.IS_STUB:
+            log.note(
+                "Fast reflashing against device flash content needs the stub "
+                "flasher. Will flash the full image."
+            )
+            diff_data = None
+
         # Pad data and update header and footer fields if needed
         image = pad_to(image, esp.FLASH_ENCRYPTED_WRITE_ALIGN if encrypted else 4)
-        if diff_data:
+        if diff_data and diff_data != "device":
             diff_data = pad_to(diff_data, 4)
 
         if not esp.secure_download_mode and not esp.get_secure_boot_enabled():
             image = _update_image_flash_params(
                 esp, address, flash_freq, flash_mode, flash_size, image
             )
-            if diff_data:
+            if diff_data and diff_data != "device":
                 diff_data = _update_image_flash_params(
                     esp, address, flash_freq, flash_mode, flash_size, diff_data
                 )
@@ -1320,7 +1376,10 @@ def write_flash(
         # With diff data: assume previous binary in flash, reflash only changed sectors
         # (no pre-flash MD5). Post-flash MD5 verifies - if it fails, we full reflash.
         if diff_data:
-            regions = _diff_flash_regions(diff_data, image, address)
+            if diff_data == "device":
+                regions = _diff_flash_regions_device(esp, image, address)
+            else:
+                regions = _diff_flash_regions(diff_data, image, address)
             if regions:
                 log.print("Changed data sectors found, fast reflashing...")
                 cycles = []
