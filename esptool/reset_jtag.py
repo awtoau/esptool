@@ -71,12 +71,12 @@ upstream is unlikely to accept a new third-party dependency. This scaffold uses
 the lazy ``import espjtag`` form; swapping to a vendored copy only changes the
 body of ``_run_jtag_reset`` below — the strategy/selection surface is unchanged.
 
-TODO (BENCH VERIFICATION PENDING): this module is import-clean and logically
-correct but has NOT yet been run end-to-end against hardware through esptool
-(the espjtag ``reset_run_from_rom`` path itself is bench-proven; its invocation
-*from esptool's library/CLI flow* and the serial-port -> USB-device mapping are
-the parts still to verify on the bench — see the integration plan, row 1 of the
-acceptance matrix).
+BENCH VERIFIED (2026-06-15, ESP32-C6 c6-xiao-c): ``esptool --after jtag-reset``
+runs end-to-end through esptool's CLI/library flow — flash over serial, then the
+serial-port -> USB-device mapping resolves the unit by stable USB serial and the
+reset boots over JTAG with no OpenOCD and no button press. Console output:
+``JTAG reset: targeting USB serial <MAC>.`` / ``Hard resetting via JTAG
+(full-system reset, boot from flash)...``. The acceptance gate (row 1) is met.
 """
 
 import os
@@ -212,10 +212,14 @@ class JTAGSystemReset(ResetStrategy):
                 "or choose a different --after reset mode."
             ) from e
 
-        if usb_path:
-            log.print(f"JTAG reset: targeting USB device {usb_path}.")
-        elif serial_number:
+        # Prefer the STABLE serial over the volatile usb_path: esptool's own
+        # resets re-enumerate the USB-Serial/JTAG device, after which the bus-port
+        # path can change but the serial does not — so serial is the robust pin on
+        # a multi-device bus.
+        if serial_number:
             log.print(f"JTAG reset: targeting USB serial {serial_number}.")
+        elif usb_path:
+            log.print(f"JTAG reset: targeting USB device {usb_path}.")
         else:
             log.note(
                 "JTAG reset: could not resolve the exact USB device from the "
@@ -224,9 +228,15 @@ class JTAGSystemReset(ResetStrategy):
             )
 
         try:
-            # espjtag's usb_path matcher takes a "<bus>-<ports>" string and falls
-            # back to the first 303a:1001 when given None. (Pinning by iSerial is
-            # an espjtag roadmap item; usb_path is the precise pin we have today.)
+            # espjtag.EspUsbJtag accepts serial= (colon/case tolerant via
+            # espjtag.transport.norm_serial); it wins when present. Else the
+            # usb_path "<bus>-<ports>" matcher; else None -> first 303a:1001.
+            if serial_number:
+                jtag = EspUsbJtag(serial=serial_number)
+            else:
+                jtag = EspUsbJtag(usb_path)
+        except TypeError:
+            # Older espjtag without serial= support — fall back to usb_path.
             jtag = EspUsbJtag(usb_path)
         except Exception as e:  # noqa: BLE001 — pyusb raises a variety of types
             raise JTAGResetUnavailable(
