@@ -64,6 +64,14 @@
         "esp-docs~=2.1",
         "sphinx-tabs",
     ]
+    # `pip install esptool[jtag]` pulls espjtag (pure-Python USB-Serial/JTAG), which
+    # enables `--after jtag-reset` (boot ESP32-C3/C5/C6/H2 over JTAG with no USB
+    # re-enumeration / no buttons) and brings its own `espjtag` console command.
+    # Without this extra, esptool works fine and `--after jtag-reset` raises an
+    # actionable hint to install it. (espjtag is not yet on PyPI — #17; until then
+    # this resolves from the git repo. Switch to a plain "espjtag>=0.1" once
+    # published.)
+    jtag = ["espjtag @ git+https://github.com/awtoau/espjtag.git"]
 
 [tool.setuptools]
     include-package-data = true
