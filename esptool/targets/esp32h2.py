@@ -4,14 +4,20 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 from ..loader import ESPLoader, StubMixin
-from ..logger import log
-from ..util import FatalError
 from .esp32c6 import ESP32C6ROM
 
 
 class ESP32H2ROM(ESP32C6ROM):
     CHIP_NAME = "ESP32-H2"
     IMAGE_CHIP_ID = 16
+
+    USB_OTG_SUPPORTED = False
+    USB_SERIAL_JTAG_SUPPORTED = True
+    WATCHDOG_RESET_SUPPORTED = False
+    SECURITY_INFO_SUPPORTED = True
+    CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = False
+    USES_MAGIC_VALUE = False
 
     DR_REG_LP_WDT_BASE = 0x600B1C00
     RTC_CNTL_WDTCONFIG0_REG = DR_REG_LP_WDT_BASE + 0x0  # LP_WDT_RWDT_CONFIG0_REG
@@ -59,16 +65,54 @@ class ESP32H2ROM(ESP32C6ROM):
         num_word = 3
         return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 21) & 0x03
 
+    def get_flash_cap(self):
+        num_word = 3
+        return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 24) & 0x07
+
+    def get_flash_vendor(self):
+        num_word = 3
+        vendor_id = (
+            self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 29
+        ) & 0x07
+        return {1: "XMC", 2: "GD", 3: "FM", 4: "TT"}.get(vendor_id, "")
+
+    def get_temp(self):
+        num_word = 3
+        return (self.read_reg(self.EFUSE_BLOCK1_ADDR + (4 * num_word)) >> 27) & 0x03
+
     def get_chip_description(self):
-        chip_name = {
-            0: "ESP32-H2",
-        }.get(self.get_pkg_version(), "Unknown ESP32-H2")
+        # ESP32-H2 + in-package flash + temperature (H/N) + flash size
+        chip_name = "ESP32-H2"
+        if self.get_flash_cap():
+            chip_name += "F"
+            chip_name += {1: "H", 2: "N"}.get(self.get_temp(), "?")
+            chip_name += {1: "4", 2: "2", 3: "1"}.get(self.get_flash_cap(), "?")
+        chip_name += {0: ""}.get(self.get_pkg_version(), "?")
+
+        if "?" in chip_name:
+            chip_name = "Unknown " + chip_name
+
         major_rev = self.get_major_chip_version()
         minor_rev = self.get_minor_chip_version()
+        # Security-enhanced variants have an S suffix since revision v1.2.
+        if self.get_flash_cap() and (major_rev, minor_rev) >= (1, 2):
+            chip_name += "S"
         return f"{chip_name} (revision v{major_rev}.{minor_rev})"
 
     def get_chip_features(self):
-        return ["BT 5 (LE)", "IEEE802.15.4", "Single Core", "96MHz"]
+        features = ["BT 5 (LE)", "IEEE802.15.4", "Single Core", "96MHz"]
+
+        flash_version = {
+            0: "No Embedded Flash",
+            1: "Embedded Flash 4MB",
+            2: "Embedded Flash 2MB",
+            3: "Embedded Flash 1MB",
+        }.get(self.get_flash_cap(), "Unknown Embedded Flash")
+        if self.get_flash_cap() in (1, 2, 3):
+            flash_version += f" ({self.get_flash_vendor()})"
+        features += [flash_version]
+
+        return features
 
     def get_crystal_freq(self):
         # ESP32H2 XTAL is fixed to 32MHz
@@ -77,15 +121,6 @@ class ESP32H2ROM(ESP32C6ROM):
     # Watchdog reset is not supported on ESP32-H2
     def watchdog_reset(self):
         ESPLoader.watchdog_reset(self)
-
-    def check_spi_connection(self, spi_connection):
-        if not set(spi_connection).issubset(set(range(0, 28))):
-            raise FatalError("SPI Pin numbers must be in the range 0-27.")
-        if any([v for v in spi_connection if v in [26, 27]]):
-            log.warning(
-                "GPIO pins 26 and 27 are used by USB-Serial/JTAG, "
-                "consider using other pins for SPI flash connection."
-            )
 
 
 class ESP32H2StubLoader(StubMixin, ESP32H2ROM):

@@ -22,7 +22,7 @@ The ``--before`` argument allows you to specify whether the chip needs resetting
     * ``--before default-reset`` is the default, which uses DTR & RTS serial control lines (see :ref:`entering-the-bootloader`) to try to reset the chip into bootloader mode.
     * ``--before no-reset`` will skip DTR/RTS control signal assignments and just start sending a serial synchronisation command to the chip. This is useful if your chip doesn't have DTR/RTS, or for some serial interfaces (like Arduino board onboard serial) which behave differently when DTR/RTS are toggled.
     * ``--before no-reset-no-sync`` will skip DTR/RTS control signal assignments and skip also the serial synchronization command. This is useful if your chip is already running the :ref:`stub bootloader <stub>` and you want to avoid resetting the chip and uploading the stub again.
-    :esp32c3 or esp32s3 or esp32c6 or esp32h2 or esp32p4 or esp32c5 or esp32c61 or esp32h21 or esp32h4: * ``--before usb-reset`` will use custom reset sequence for USB-JTAG-Serial (used for example for ESP chips connected through the USB-JTAG-Serial peripheral). Usually, this option doesn't have to be used directly. Esptool should be able to detect connection through USB-JTAG-Serial.
+    :USB_SERIAL_JTAG_SUPPORTED: * ``--before usb-reset`` will use custom reset sequence for USB-JTAG-Serial (used for example for ESP chips connected through the USB-JTAG-Serial peripheral). Usually, this option doesn't have to be used directly. Esptool should be able to detect connection through USB-JTAG-Serial.
 
 .. _after-reset:
 
@@ -33,12 +33,31 @@ The ``--after`` argument allows you to specify whether the chip should be reset 
 
 .. list::
 
-    * ``--after hard-reset`` is the default. The RTS serial control line is used to reset the chip into a normal boot sequence.
+    * ``--after hard-reset`` is the default. It resets the chip into the normal boot sequence. With a USB-to-UART adapter, the RTS serial control line is normally connected to the chip's enable pin.
     :esp8266: * ``--after soft-reset`` runs the user firmware, but any subsequent reset will return to the serial bootloader. This was the reset behaviour in esptool v1.x.
     * ``--after no-reset`` leaves the chip in the serial bootloader, no reset is performed.
     * ``--after no-reset-stub`` leaves the chip in the stub bootloader, no reset is performed.
-    :not esp8266 and not esp32 and not esp32h2 and not esp32c6 and not esp32h4 and not esp32e22: * ``--after watchdog-reset`` hard-resets the chip by triggering an internal watchdog reset. This is useful when the RTS control line is not available, especially in the USB-OTG and USB-Serial/JTAG modes. Use this if a chip is getting stuck in download mode when using the default reset method in USB-Serial/JTAG mode. Using this may cause the port to re-enumerate on Linux (e.g. ``/dev/ttyACM0`` -> ``/dev/ttyACM1``). Read more about the limitations :ref:`here <wdt-reset-limitations>`.
+    :WATCHDOG_RESET_SUPPORTED: * ``--after watchdog-reset`` hard-resets the chip by triggering an internal watchdog. See :ref:`Watchdog Reset Limitations <wdt-reset-limitations>`.
 
+If a :ref:`custom hard reset sequence <custom-reset-sequences>` is defined in the configuration file, it replaces the sequence used by ``--after hard-reset``. Esptool reports the executed sequence, so the output always shows which one was used.
+
+.. only:: USB_SERIAL_JTAG_SUPPORTED
+
+    With USB-Serial/JTAG, the peripheral interprets the RTS serial control
+    signal as a core reset. This reset does not re-sample the boot strapping
+    pins, so a chip that entered download mode manually may remain there.
+
+    .. only:: WATCHDOG_RESET_SUPPORTED
+
+        If this happens, ``--after watchdog-reset`` can be used to trigger a
+        full system reset.
+
+.. only:: USB_OTG_SUPPORTED and WATCHDOG_RESET_SUPPORTED
+
+    When USB-OTG is detected, ``--after hard-reset`` may automatically use an
+    internal watchdog reset where required and supported. A custom hard reset
+    sequence is not used in that case, because no serial control lines are
+    involved.
 
 Connect Loop
 ------------
@@ -69,14 +88,14 @@ The ``--no-stub`` option disables uploading of a software "stub loader" that man
 
 Passing ``--no-stub`` will disable certain options, as not all options are implemented in every chip's ROM loader.
 
-.. only:: not esp8266
+.. only:: CUSTOM_SPI_FLASH_PINS_SUPPORTED
 
     Overriding SPI Flash Connections: ``--spi-connection``
     ------------------------------------------------------
 
     The optional ``--spi-connection`` argument overrides the SPI flash connection configuration on {IDF_TARGET_NAME}. This means that the SPI flash can be connected to other pins, or esptool can be used to communicate with a different SPI flash chip to the default.
 
-    Supply the ``--spi-connection`` argument after the ``esptool`` command, ie ``esptool flash-id --spi-connection HSPI``.
+    Supply the ``--spi-connection`` argument after the ``esptool`` command. A custom pin mapping uses the form ``esptool flash-id --spi-connection <CLK>,<Q>,<D>,<HD>,<CS>``.
 
     .. note::
 
@@ -85,9 +104,9 @@ Passing ``--no-stub`` will disable certain options, as not all options are imple
     Default Behavior
     ^^^^^^^^^^^^^^^^
 
-    If the ``--spi-connection`` argument is not provided, the SPI flash is configured to use :ref:`pin numbers set in eFuse <espefuse-spi-flash-pins>`. These are the same SPI flash pins that are used during a normal boot.
+    If the ``--spi-connection`` argument is not provided, the SPI flash uses the same pins that are used during a normal boot.
 
-    The only exception to this is if the ``--no-stub`` option is also provided. In this case, eFuse values are ignored and ``--spi-connection`` will default to ``--spi-connection SPI`` unless set to a different value.
+    These pins can be configured using :ref:`SPI pad eFuses <espefuse-spi-flash-pins>`.
 
     .. only:: esp32
 
@@ -128,8 +147,6 @@ Passing ``--no-stub`` will disable certain options, as not all options are imple
 
         For example, ``--spi-connection 6,17,8,11,16`` sets an identical configuration to the factory eFuse configuration for ESP32s with embedded flash.
 
-        When setting a custom pin configuration, the SPI peripheral (not HSPI) will be used unless the ``CLK`` pin value is set to 14 (HSPI CLK), in which case the HSPI peripheral will be used.
-
     .. note::
 
         Some GPIO pins might be shared with other peripherals. Therefore, some SPI pad pin configurations might not work reliably or at all. Use a different combination of pins if you encounter issues.
@@ -165,12 +182,12 @@ at least one FilterValue for each specified FilterType to be considered. Example
 
 See also the `Espressif USB customer-allocated PID repository <https://github.com/espressif/usb-pids>`_
 
-Output Verbosity
-----------------
+Output and CLI Appearance
+-------------------------
 
 Output verbosity can be controlled using the ``--verbose`` and ``--silent`` flags.
 
-Verbose output: ``--verbose``, ``-v``
+Verbose Output: ``--verbose``, ``-v``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 .. _verbose:
 
@@ -182,7 +199,7 @@ The ``--verbose``, ``-v`` flag can be used to show all output without any overwr
 
 See :ref:`the trace option <tracing-communications>` if you want to dump all serial interactions to the standard output for debugging purposes.
 
-Silent output: ``--silent``, ``-s``
+Silent Output: ``--silent``, ``-s``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 .. _silent:
 
@@ -191,3 +208,41 @@ The ``--silent``, ``-s`` flag can be used to limit the output to errors only:
 .. code-block:: bash
 
     esptool -s write-flash 0x0 image.bin
+
+.. _disabling_color_output:
+
+Disabling Color Output
+^^^^^^^^^^^^^^^^^^^^^^
+
+Esptool may emit ANSI color codes in terminal output (for example, errors in red).
+If this causes problems when redirecting output or parsing logs, set the ``NO_COLOR``
+environment variable before running esptool:
+
+.. code-block:: bash
+
+    NO_COLOR=1 esptool flash-id
+
+Any non-empty value disables color output. This follows the `NO_COLOR <https://no-color.org/>`__
+convention and applies to ``esptool``, ``espefuse``, ``espsecure`` and ``esp_rfc2217_server``.
+
+CLI Help Themes
+^^^^^^^^^^^^^^^
+
+If the default ``--help`` styling is hard to read in your terminal (for example on
+a light or non-standard background), you can choose a different theme with the
+``RICH_CLICK_THEME`` environment variable:
+
+.. code-block:: bash
+
+    RICH_CLICK_THEME=solarized-slim esptool -h
+
+To keep the setting for the rest of the shell session, export it instead:
+
+.. code-block:: bash
+
+    export RICH_CLICK_THEME=solarized-slim
+
+See the `rich-click themes documentation
+<https://ewels.github.io/rich-click/latest/documentation/themes/>`__ for available
+themes and further options. ``RICH_CLICK_THEME`` customizes ``--help`` styling only;
+to disable colors in all terminal output (including help), use ``NO_COLOR`` instead.

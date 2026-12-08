@@ -33,14 +33,19 @@ import sys
 import tempfile
 import time
 
-from bitstring import BitStream
-
 # Make command line options --port, --reset-port and --chip available
-from conftest import arg_chip, arg_port, arg_reset_port, need_to_install_package_err
+from conftest import (
+    IMAGES_FIXTURES_DIR,
+    SECURE_FIXTURES_DIR,
+    arg_chip,
+    arg_port,
+    arg_reset_port,
+    need_to_install_package_err,
+)
 
 TEST_DIR = os.path.abspath(os.path.dirname(__file__))
-IMAGES_DIR = os.path.join(TEST_DIR, "images", "efuse")
-S_IMAGES_DIR = os.path.join(TEST_DIR, "secure_images")
+IMAGES_DIR = os.path.join(str(IMAGES_FIXTURES_DIR), "efuse")
+S_IMAGES_DIR = str(SECURE_FIXTURES_DIR)
 
 from unittest.mock import MagicMock, patch
 
@@ -48,6 +53,7 @@ import pytest
 
 try:
     from espefuse import SUPPORTED_CHIPS
+    from espefuse.efuse.bitstring import BitStream
 except ImportError:
     need_to_install_package_err()
 
@@ -265,6 +271,18 @@ class TestReadCommands(EfuseTestCase):
     def test_summary_json(self):
         self.espefuse_py("summary --format json")
 
+    def test_summary_json_to_file(self):
+        tmp_file = tempfile.NamedTemporaryFile(delete=False)
+        tmp_file.close()
+        self.espefuse_py(f"summary --format json --file {tmp_file.name}")
+        with open(tmp_file.name) as f:
+            try:
+                summary = json.load(f)
+            except json.JSONDecodeError as e:
+                pytest.fail(f"JSON summary was not written to the file: {e}")
+            assert summary, "JSON summary is empty"
+        os.unlink(tmp_file.name)
+
     def test_summary_json_raw_value(self):
         output = self.espefuse_py("summary --format json")
         start = output.find("{")
@@ -301,6 +319,11 @@ class TestReadCommands(EfuseTestCase):
             ret_code=2,
         )
 
+    def test_summary_active(self):
+        full_summary_lines = self.espefuse_py("summary").count("\n")
+        active_summary_lines = self.espefuse_py("summary --active").count("\n")
+        assert active_summary_lines < full_summary_lines // 2
+
     def test_get_custom_mac(self):
         self.espefuse_py("get-custom-mac -h")
         if arg_chip == "esp32":
@@ -309,20 +332,27 @@ class TestReadCommands(EfuseTestCase):
             right_msg = "Custom MAC Address: 00:00:00:00:00:00 (OK)"
         self.espefuse_py("get-custom-mac", check_msg=right_msg)
 
-    def test_adc_info(self):
-        self.espefuse_py("adc-info -h")
-        self.espefuse_py("adc-info")
+    @pytest.mark.parametrize("command", ["calib-info", "adc-info"])
+    def test_calib_info(self, command):
+        self.espefuse_py(f"{command} -h")
+        self.espefuse_py(command)
 
-    def test_adc_info_2(self):
+    def test_calib_info_2(self):
         if arg_chip == "esp32":
             self.espefuse_py("burn-efuse BLK3_PART_RESERVE 1")
         elif arg_chip in ["esp32c3", "esp32s3"]:
             self.espefuse_py("burn-efuse BLK_VERSION_MAJOR 1")
-        elif arg_chip in ["esp32c2", "esp32s2", "esp32c6"]:
+        elif arg_chip in ["esp32c2", "esp32s2", "esp32c6", "esp32h4", "esp32h21"]:
             self.espefuse_py("burn-efuse BLK_VERSION_MINOR 1")
-        elif arg_chip in ["esp32h2"]:
+        elif arg_chip in ["esp32h2", "esp32s31"]:
             self.espefuse_py("burn-efuse BLK_VERSION_MINOR 2")
-        self.espefuse_py("adc-info")
+        output = self.espefuse_py("calib-info")
+        if arg_chip in ["esp32h4", "esp32h21"]:
+            assert "Block version:" in output
+        if arg_chip == "esp32s31":
+            assert "Block version: 2" in output
+            assert "ADC1_DIFF_K" in output
+            assert "ADC2_N_B" in output
 
     def test_check_error(self):
         self.espefuse_py("check-error -h")
@@ -403,7 +433,8 @@ class TestReadProtectionCommands(EfuseTestCase):
         assert count_protects == output.count("is already read protected")
 
     @pytest.mark.skipif(
-        arg_chip == "esp32p4", reason="BLOCK_SYS_DATA2 is used by ADC calib"
+        arg_chip in ["esp32p4", "esp32h4", "esp32h21"],
+        reason="BLOCK_SYS_DATA2 is used for calibration data",
     )
     def test_read_protect_efuse2(self):
         if arg_chip not in ["esp32", "esp32c2"] and Command(
@@ -1506,8 +1537,8 @@ class TestBurnBlockDataCommands(EfuseTestCase):
         ) in output
         self.check_data_block_in_log(output, f"{IMAGES_DIR}/256bit")
 
-        if arg_chip != "esp32p4":
-            # BLOCK10 is free. In P4 it is used for ADC calib data.
+        if arg_chip not in ["esp32p4", "esp32h4", "esp32h21"]:
+            # BLOCK10 is used for calibration data on P4, H4, and H21.
             self.espefuse_py(
                 f"burn-block-data \
                 BLOCK10 {IMAGES_DIR}/256bit_3"
@@ -2064,6 +2095,30 @@ class TestPublicAPI(EfuseTestCase):
         args.update(kwargs)
         return init_commands(**args)
 
+    def test_public_api_calib_info(self, capsys):
+        with self._init_commands() as espefuse:
+            capsys.readouterr()
+            espefuse.calib_info()
+            output = capsys.readouterr().out
+            espefuse.adc_info()
+            assert capsys.readouterr().out == output
+
+    def test_public_api_summary_json_to_file(self):
+        tmp_file = tempfile.NamedTemporaryFile(delete=False)
+        tmp_file.close()
+        with self._init_commands() as espefuse:
+            file = open(tmp_file.name, "w")
+            espefuse.summary(format="json", file=file)
+            # The summary has to be on the disk, not left in the write buffer
+            with open(tmp_file.name) as f:
+                try:
+                    summary = json.load(f)
+                except json.JSONDecodeError as e:
+                    pytest.fail(f"JSON summary was not written to the file: {e}")
+                assert summary, "JSON summary is empty"
+            file.close()
+        os.unlink(tmp_file.name)
+
     @pytest.mark.skipif(arg_chip != "esp32", reason="This test is only for esp32")
     def test_public_api_batch_mode(self):
         with self._init_commands(batch_mode=True) as espefuse:
@@ -2336,7 +2391,7 @@ class TestMultipleCommands(EfuseTestCase):
             summary"
         )
         assert (
-            "Warning: Deprecated: Command 'burn_bit' is deprecated. "
+            "WARNING: Deprecated: Command 'burn_bit' is deprecated. "
             "Use 'burn-bit' instead." in output
         )
         output = self.espefuse_py("-d summary")
@@ -2347,7 +2402,7 @@ class TestMultipleCommands(EfuseTestCase):
             "summary \
             dump \
             get-custom-mac \
-            adc-info \
+            calib-info \
             check-error"
         )
 
@@ -2509,3 +2564,110 @@ class TestCustomKeyPurposes(EfuseTestCase):
             " = cb 27 91 a3 71 b0 c0 32 2b f7 37 04 78 ba 09 62 "
             "22 4c ab 1c f2 28 78 79 e4 29 67 3e 7d a8 44 63 R/-"
         ) in output
+
+
+class TestTokenDump(EfuseTestCase):
+    def _set_target_wafer_version(self):
+        if arg_chip == "esp32":
+            # ESP32 has to be ECO3 (v3.0) for tests
+            self.espefuse_py("burn-efuse CHIP_VER_REV1 1 CHIP_VER_REV2 1")
+        elif arg_chip == "esp32c2":
+            # ESP32C2 has to be (v1.0) for tests
+            self.espefuse_py("burn-efuse WAFER_VERSION_MAJOR 1 WAFER_VERSION_MINOR 2")
+        elif arg_chip == "esp32c3":
+            # ESP32C3 has to be (v0.4) for tests
+            self.espefuse_py("burn-efuse WAFER_VERSION_MINOR_LO 4")
+
+    def _extract_token(self, output: str) -> str:
+        # Find tokens starting with EFS
+        m = re.search(r"(EFS[^\s]+)", output)
+        assert m, f"No efuse token found in output:\n{output}"
+        return m.group(1)
+
+    @pytest.mark.parametrize(
+        "expected_read_regs",
+        [
+            pytest.param(
+                "read_regs: 00010000",
+                id="esp32",
+                marks=pytest.mark.skipif(arg_chip != "esp32", reason="esp32-only"),
+            ),
+            pytest.param(
+                "read_regs: 00000000 00000001",
+                id=arg_chip,
+                marks=pytest.mark.skipif(
+                    arg_chip == "esp32", reason="other chips only"
+                ),
+            ),
+        ],
+    )
+    def test_token_dump_basic(self, expected_read_regs):
+        # Produce a token and verify dump/summary consume it.
+        out = self.espefuse_py("burn-efuse RD_DIS 1 --show-token")
+        token = self._extract_token(out)
+        # token contains chip name
+        assert f":{arg_chip}:" in token
+        parts = token.split(":")
+        assert len(parts) >= 6, "Unexpected token format"
+        # version field must be numeric
+        assert parts[2].isdigit(), f"Version field is not numeric: {parts[2]}"
+
+        # Use token with dump and summary; should produce readable efuse output
+        dump_out = self.espefuse_py(f"--token {token} dump")
+        assert expected_read_regs in dump_out
+
+        summary_out = self.espefuse_py(f"--token {token} summary --active")
+        assert "RD_DIS" in summary_out
+
+    @pytest.mark.parametrize(
+        "write_token, read_token, cmd",
+        [
+            pytest.param(
+                "EFSW:esp32:300:AAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8:::x8WPiQ",  # noqa: E501
+                "EFSR:esp32:300:AAABAAAAAAAAAAAAAIAAAAAAAAAAABAAAAAAAA::oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8:::fPaC-A",  # noqa: E501
+                f"burn-efuse RD_DIS 1  burn-bit BLOCK1 1  burn-key BLOCK2 {IMAGES_DIR}/256bit --no-protect-key --show-token",  # noqa: E501
+                id="esp32",
+                marks=pytest.mark.skipif(arg_chip != "esp32", reason="esp32-only"),
+            ),
+            pytest.param(
+                "EFSW:esp32c2:102:gQAAAAAEAAA:AgAAAAAAAAAAAAAA::v769vLu6ubi3trW0s7KxsK-urayrqqmop6alpKOioaA::LJ-90Q",  # noqa: E501
+                "EFSR:esp32c2:102:gQAAAAAEAAA:AgAAAAAAAAAAAAAA:AAAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:v769vLu6ubi3trW0s7KxsK-urayrqqmop6alpKOioaA::Vn87fw",  # noqa: E501
+                f"burn-efuse WR_DIS 1  burn-bit BLOCK1 1  burn-key BLOCK_KEY0 {IMAGES_DIR}/256bit  XTS_AES_128_KEY --no-read-protect --show-token",  # noqa: E501
+                id="esp32c2",
+                marks=pytest.mark.skipif(arg_chip != "esp32c2", reason="esp32c2-only"),
+            ),
+            pytest.param(
+                "EFSW:esp32c3:004:AAGAAAEAAAAAAAAEAAAAAAAAAAAAAAAA::AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA::v769vLu6ubi3trW0s7KxsK-urayrqqmop6alpKOioaA::::::::n9AtsQ",  # noqa: E501
+                "EFSR:esp32c3:004:AAGAAAEAAAAAAAAEAAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAA:AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA::::::::::epNVBg",  # noqa: E501
+                f"burn-efuse RD_DIS 1  burn-bit BLOCK2 1  burn-key BLOCK_KEY0 {IMAGES_DIR}/256bit  XTS_AES_128_KEY --no-read-protect --show-token",  # noqa: E501
+                id="esp32c3",
+                marks=pytest.mark.skipif(arg_chip != "esp32c3", reason="esp32c3-only"),
+            ),
+        ],
+    )
+    def test_multy_burn_cmds_produce_token(self, write_token, read_token, cmd):
+        out = self.espefuse_py(cmd)
+        extracted_write_token = self._extract_token(out)
+
+        dump_out = self.espefuse_py("dump --format token")
+        extracted_read_token = self._extract_token(dump_out)
+
+        assert extracted_write_token == write_token
+        assert extracted_read_token == read_token
+
+
+@pytest.mark.skipif(reset_port is not None, reason="Runs on a virtual chip only")
+class TestCallsInOneProcess(EfuseTestCase):
+    def _main(self, cmd):
+        import espefuse
+
+        espefuse.main(
+            f"--chip {arg_chip} --virt --path-efuse-file {self.efuse_file.name} "
+            f"--do-not-confirm {cmd}".split()
+        )
+
+    def test_batch_burn_runs_once(self):
+        # Two burn commands in one call burn in batch mode. A later call in the
+        # same process must not run that batch again.
+        self._main("burn-bit BLOCK3 0 burn-bit BLOCK3 1")
+        self._main("summary")

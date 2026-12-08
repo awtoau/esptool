@@ -1,3 +1,127 @@
+## v5.7.0 (2026-11-23)
+
+### ✨ New Features
+
+- **stub_flasher**: Update flasher stub to v2.0.0 *(Jaroslav Burian - 91b6c04)*
+- **esp32p4**: Support flash power-on on ECO8 *(wanglei - dd44383)*
+- **espefuse**: Rename adc-info to calib-info with compatibility aliases *(Konstantin Kondrashov - 46b2f10)*
+- Report ESP32-S31 variant information from eFuse *(Peter Dragun - 5a0183d)*
+
+### 🐛 Bug Fixes
+
+- **espefuse**: keep one result callback when main() is called more than once *(Harshal Patil - 0550543)*
+- validate the alignment of the files passed to --encrypt-files *(Peter Dragun - 3da1478)*
+
+
+## v5.6.0 (2026-10-15)
+
+### ✨ New Features
+
+- **stub_flasher**: Update flasher stub to v1.4.1 *(Peter Dragun - 0ffcfea)*
+- **espefuse**: Adds ADC weight efuse fields for ESP32-S31 *(Konstantin Kondrashov - 62fdad2)*
+
+### 🐛 Bug Fixes
+
+- **espefuse**: Update ESP32-H21 eFuse definitions for ECO3 *(Konstantin Kondrashov - bcfd059)*
+- **espefuse**: Update ESP32-H4 eFuse definitions to V0.5 *(Konstantin Kondrashov - 4f53ac6)*
+- **esp32h2**: Identify chip variant and embedded flash *(Konstantin Kondrashov - a6a4ea0)*
+- **espefuse**: Replace the bitstring dependency with a minimal local module *(Roland Dobai - 402ec4b)*
+- Declare the license as an SPDX expression *(Peter Dragun - ea9a60d)*
+
+
+## v5.5.0 (2026-10-08)
+
+### ✨ New Features
+
+- **stub_flasher**: Update flasher stub to v1.4.0 *(Jaroslav Burian - 3fa0a3c)*
+- **cli**: accept 64m and 32m flash frequencies *(Jaroslav Burian - bf85060)*
+- **esp32h21**: Add support for flasher stub *(Vojtech Piroch - 7f5da4d)*
+- **stub_flasher**: Update flasher stub to 1.3.0 *(Vojtech Piroch - f14941e)*
+- **espefuse**: Add efuse calibration data for esp32s31 *(Konstantin Kondrashov - cbabcc6)*
+
+### 🐛 Bug Fixes
+
+- **load-ram**: Warn when the image is incompatible with the chip *(Jaroslav Burian - 8041d2b)*
+- **esp32s31**: Fix addresses for disabling watchdogs when using USB-Serial/JTAG *(Peter Dragun - 3c4c026)*
+- **xmc**: Print boot-up fix success only when the re-check passes *(Jaroslav Burian - 04783ea)*
+- **espsecure**: report missing EC_PARAMS attribute of HSM ECDSA key *(Jaroslav Burian - 184699a)*
+- **espsecure**: select HSM ECDSA parameters from key curve *(Shubham-Padkonde - 30ff22a)*
+- **espefuse**: Warn when ESP32-P4 Secure Download Mode leaves flash unwritable *(Jaroslav Burian - b4b4c58)*
+- **write-flash**: Only reject incompatible bootloader images *(Jaroslav Burian - d2c6246)*
+- **esp32c5**: Identify chip variant and embedded flash/PSRAM in chip description *(Jan Beran - 679f8be)*
+- **esp32c5**: Enable baud rate change in Secure Download Mode *(Jaroslav Burian - 470f0b3)*
+- **esp32h4**: correct target definitions *(Jaroslav Burian - 5a3b860)*
+- **esp32h21**: Correct target definitions *(Vojtech Piroch - 605c7fd)*
+- **usb-otg**: Limit block size to 0x800 for uploading stub without VID/PID *(Peter Dragun - e781a1c)*
+- Reject custom --spi-connection pins on unsupported chips *(Jaroslav Burian - 88d0213)*
+- Mimic how ROM computes crystal freq when stub enabled in ESP32 *(Jan Beran - 6fcb061)*
+
+### 📖 Documentation
+
+- **contributing**: Rewrite the contributions guide and add AGENTS.md *(Roland Dobai - b6d1bb4)*
+- **sdm**: Show baud rate change limitation only for ESP32-C2 *(Jaroslav Burian - ef38b3e)*
+- **test**: License fixtures under CC0 and document their origin *(Jakub Kocka - b08d06b)*
+- Generate flash frequency encodings from target classes *(Jaroslav Burian - 8aefcac)*
+- expose USB and reset capabilities from target classes *(Peter Dragun - d1f8230)*
+- derive bootloader offset and flash frequency from target classes *(Peter Dragun - b669113)*
+- Remove boot pins values and fix IDF links *(Vojtech Piroch - 2d7c29b)*
+
+### 🔧 Code Refactoring
+
+- **targets**: Add FLASH_32BIT_ADDR_SUPPORTED target capability *(Jaroslav Burian - 589c349)*
+- **espefuse**: Generalize calibration efuse naming *(Konstantin Kondrashov - 9d52132)*
+
+
+## v5.4.0 (2026-09-02)
+
+### ✨ New Features
+
+- **stub_flasher**: Update flasher stub to v1.2.2 *(Jaroslav Burian - 4b64d42)*
+- **stub_flasher**: Update flasher stub to v1.2.1 *(Jaroslav Burian - e881f4a)*
+- **stub_flasher**: Bump flasher stub to v1.1.0 *(Jaroslav Burian - 8fbc269)*
+- **esptool**: Add Secure Debug Controller commands *(Aditya Patwardhan - 92842ee)*
+- **espsecure**: Add support for Secure Debug Controller commands *(Aditya Patwardhan - ba57b82)*
+- **espefuse**: Adds eFuse token dump *(Konstantin Kondrashov - a634b47)*
+- Extract connect_esp function to cmds *(Nebojša Cvetković - 9a6c5cb)*
+- Migrate esp_rfc2217_server to use esp-pylib and rich_click *(Peter Dragun - 8ec37d3)*
+- Migrate esptool to use esp-pylib *(Peter Dragun - bd052d6)*
+
+### 🐛 Bug Fixes
+
+- **espefuse**: Correct eFuse error and date register offsets *(Roland Dobai - 464304e)*
+- **esp32-c61**: Identify in-package flash and PSRAM variants *(Roland Dobai - bed2388)*
+- **espefuse**: Close the summary file after writing the JSON output *(Peter Dragun - 9f5d8b0)*
+- **espefuse**: Remove adc_tp class for irrelevant fields *(Konstantin Kondrashov - e7f3ca8)*
+- Unlocked cryptography bounds for Intel Mac *(Jakub Kocka - c4fc382)*
+- Budget stub erase work in compressed flash timeouts *(Jaroslav Burian - 1040eea)*
+- Raise default erase_region_timeout_per_mb to 40s *(Jaroslav Burian - b1594ce)*
+- satisfy mypy after adding esp-pylib to pre-commit *(Peter Dragun - c4eb420)*
+
+### 📖 Documentation
+
+- **troubleshooting**: Make Secure Boot limitations only visible for ESP32-C3 *(Peter Dragun - 18cd4c7)*
+- **contributing.rst**: Add section about reusing shared code (esp-pylib) *(Peter Dragun - 82d7d7a)*
+- Add ESP32-S31 target to documentation *(Peter Dragun - 9a35108)*
+- Fix missing ESP32-C61 in chip list for 32MB+ flash access *(Peter Dragun - cd5c428)*
+- Fix supported flash sizes for esp32p4, esp32c5, esp32c61 and esp32h4 *(Peter Dragun - 863c2b5)*
+- Add documentation for color output and CLI help themes *(Peter Dragun - 0315a10)*
+
+
+## v5.3.1 (2026-06-26)
+
+### 🐛 Bug Fixes
+
+- **espefuse**: Remove non-existent HMAC key purposes for ESP32-C61 *(harshal.patil - ec4fc2a)*
+- **pyinstaller**: Bundle pyserial URL handlers *(Lucas Saavedra Vaz - 1044f3c)*
+- Preserve VID/PID lookup for symlinked ports *(Jaroslav Burian - aea67cd)*
+- Fix operations over USB-Serial/JTAG transport in Secure Download Mode *(Radim Karniš - 6c9ad54)*
+- Raise FatalError instead of leaking StopIteration *(Roland Dobai - 2b5bc8b)*
+
+### 📖 Documentation
+
+- **stub_flasher**: Document esp-flasher-stub and announce legacy stub deprecation *(Radim Karniš - ff37ef7)*
+
+
 ## v5.3.0 (2026-06-01)
 
 ### ✨ New Features

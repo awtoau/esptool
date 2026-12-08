@@ -67,6 +67,10 @@ class EfuseDefineRegisters(EfuseRegistersBase):
     EFUSE_BLK0_RDATA5_REG = DR_REG_EFUSE_BASE + 0x014
     EFUSE_RD_CHIP_VER_REV2 = 1 << 20
 
+    ERRORS = [
+        EFUSE_REG_DEC_STATUS,
+    ]
+
 
 class EfuseDefineBlocks(EfuseBlocksBase):
     __base_regs = EfuseDefineRegisters.DR_REG_EFUSE_BASE
@@ -88,6 +92,16 @@ class EfuseDefineBlocks(EfuseBlocksBase):
             if blk.name:
                 list_of_names.append(blk.name)
         return list_of_names
+
+    def get_blocks_for_keys(self):
+        return [
+            "BLOCK1",
+            "flash_encryption",
+            "BLOCK2",
+            "secure_boot_v1",
+            "secure_boot_v2",
+            "BLOCK3",
+        ]
 
 
 class EfuseDefineFields(EfuseFieldsBase):

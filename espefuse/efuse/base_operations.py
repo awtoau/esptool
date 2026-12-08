@@ -13,14 +13,15 @@ from collections.abc import Callable
 from typing import Any, BinaryIO, TextIO, cast
 
 import rich_click as click
-from bitstring import BitStream
+from rich.markup import escape
 
 import espsecure
 import esptool
+from espefuse.efuse.bitstring import BitStream
 from esptool.logger import log
 
 from . import base_fields, util
-from .emulate_efuse_controller_base import EmulateEfuseControllerBase
+from .emulate_efuse_controller_base import EfsToken, EmulateEfuseControllerBase
 
 
 class EfuseArgument(click.Argument):
@@ -51,7 +52,9 @@ class EfuseValuePairType(click.ParamType):
         self.efuse_choices = efuse_choices
         self.efuses = efuses
 
-    def convert(self, value: str, param: click.Parameter | None, ctx: click.Context):
+    def convert(
+        self, value: list[str], param: click.Parameter | None, ctx: click.Context | None
+    ):
         def check_efuse_name(efuse_name: str):
             if efuse_name not in self.efuse_choices:
                 raise click.BadParameter(
@@ -90,7 +93,11 @@ class EfuseValuePairType(click.ParamType):
 class CustomMACType(click.ParamType):
     name = "custom_mac"
 
-    def convert(self, value: str, param: click.Parameter | None, ctx: click.Context):
+    def convert(
+        self, value: str, param: click.Parameter | None, ctx: click.Context | None
+    ):
+        if ctx is None:
+            raise click.BadParameter("Internal error: missing click context.")
         return base_fields.CheckArgValue(ctx.obj["efuses"], "CUSTOM_MAC")(value)
 
 
@@ -99,7 +106,7 @@ class TupleParameter(EfuseArgument):
         self.max_arity = kwargs.pop("max_arity", None)
         super().__init__(*args, **kwargs)
 
-    def make_metavar(self, ctx=None) -> str:
+    def make_metavar(self, ctx: click.Context | None = None) -> str:
         if self.nargs == 1:
             return super().make_metavar(ctx)  # type: ignore
         if self.max_arity is None:
@@ -155,6 +162,26 @@ def add_force_write_always(function: Callable):
         "or clear any bit which has already been set.",
         is_flag=True,
         callback=callback,
+        expose_value=False,
+    )(function)
+
+
+def add_show_token(function: Callable):
+    def callback(ctx: click.Context, param: click.Parameter, value: str):
+        ctx.ensure_object(dict)
+        if ctx.obj.get("commands", None) is not None:
+            if not ctx.obj["commands"].efuses.show_token:
+                ctx.obj["commands"].efuses.show_token = value
+
+    return click.option(
+        "--show-token",
+        help="Display the eFuse token dump for the write operation before "
+        "the confirmation prompt. This produces EFSW token. If the goal is "
+        "only to obtain the token, press ENTER to abort (no burning will occur). "
+        "Be aware that this may expose sensitive data.",
+        is_flag=True,
+        callback=callback,
+        expose_value=False,
     )(function)
 
 
@@ -269,6 +296,7 @@ class BaseCommands(ABC):
         @click.option(
             "--force", is_flag=True, help="Suppress errors when burning eFuses."
         )
+        @add_show_token
         @click.pass_context
         def burn_efuse_cli(ctx, name_value_pairs, force):
             self.burn_efuse(name_value_pairs, force)
@@ -291,6 +319,7 @@ class BaseCommands(ABC):
                 ]
             ),
         )
+        @add_show_token
         @click.pass_context
         def read_protect_efuse_cli(ctx, efuse_name):
             self.read_protect_efuse(efuse_name)
@@ -313,6 +342,7 @@ class BaseCommands(ABC):
                 ]
             ),
         )
+        @add_show_token
         def write_protect_efuse_cli(efuse_name):
             """Disable writing to the eFuse with the specified name."""
             self.write_protect_efuse(efuse_name)
@@ -347,6 +377,7 @@ class BaseCommands(ABC):
             help="Byte offset in the eFuse block.",
         )
         @add_force_write_always
+        @add_show_token
         def burn_block_data_cli(block_datafile, offset, **kwargs):
             block, datafile = zip(*block_datafile)
             self.burn_block_data(block, datafile, offset)
@@ -364,6 +395,7 @@ class BaseCommands(ABC):
             required=True,
         )
         @add_force_write_always
+        @add_show_token
         def burn_bit_cli(block, bit_number, **kwargs):
             """Burn bit in the eFuse block."""
             self.burn_bit(block, bit_number)
@@ -371,11 +403,12 @@ class BaseCommands(ABC):
         @cli.command("dump")
         @click.option(
             "--format",
-            type=click.Choice(["default", "split", "joint"]),
+            type=click.Choice(["default", "split", "joint", "token"]),
             default="default",
             help="Select the dump format: default - usual console eFuse dump; "
             "joint - all eFuse blocks are stored in one file; "
-            "split - each eFuse block is placed into its own file.",
+            "split - each eFuse block is placed into its own file. "
+            "token - dump read area of efuses in EFSR token format.",
         )
         @click.option(
             "--file-name",
@@ -396,15 +429,16 @@ class BaseCommands(ABC):
             default="summary",
             help="Select the summary format.",
         )
+        @click.option("--active", is_flag=True, help="Show only active eFuses.")
         @click.option(
             "--file",
             type=click.File("w"),
             default=sys.stdout,
             help="File to save the eFuse summary to.",
         )
-        def summary_cli(format, file, efuses_to_show=[]):
+        def summary_cli(format, file, efuses_to_show=[], active=False):
             """Print human-readable summary of eFuse values."""
-            self.summary(efuses_to_show, format, file)
+            self.summary(efuses_to_show, format, file, active)
 
         @cli.command("check-error")
         @click.option(
@@ -416,13 +450,21 @@ class BaseCommands(ABC):
             self.check_error(recovery, ctx.obj["do_not_confirm"])
 
         @cli.command(
-            "adc-info",
-            short_help="Display information about ADC calibration data "
-            "stored in eFuse.",
-            help="Display information about ADC calibration data stored in eFuse.",
+            "calib-info",
+            short_help="Display calibration data stored in eFuse.",
+            help="Display calibration data stored in eFuse.",
         )
+        def calib_info_cli():
+            self.calib_info()
+
+        # Hidden backward-compatible alias for calib-info.
+        @cli.command("adc-info", hidden=True)
         def adc_info_cli():
-            self.adc_info()
+            log.warn(
+                "Deprecated: Command 'adc-info' is deprecated. "
+                "Use 'calib-info' instead."
+            )
+            self.calib_info()
 
         @cli.command(
             "burn-custom-mac",
@@ -437,6 +479,7 @@ class BaseCommands(ABC):
             type=CustomMACType(),
         )
         @add_force_write_always
+        @add_show_token
         def burn_custom_mac_cli(mac, **kwargs):
             self.burn_custom_mac(mac)
 
@@ -660,13 +703,16 @@ class BaseCommands(ABC):
         efuses_to_show: list[str] = [],
         format: str = "summary",
         file: TextIO = sys.stdout,
+        active: bool = False,
     ):
         """
         Print a human-readable or json summary of eFuse contents.
 
         Args:
             efuses_to_show: List of eFuse names to show.
-            format: Format to use for the summary.
+            format: Format to use for the summary. Supported: "summary", "json",
+                "value_only".
+            active: Print only fields that are non-zero or with protections.
             file: File to write the summary to.
         """
         ROW_FORMAT = "%-50s %-50s%s = %s %s %s"
@@ -680,7 +726,7 @@ class BaseCommands(ABC):
         json_efuse = {}
         summary_efuse = []
         if file != sys.stdout:
-            log.print("Saving eFuse values to " + file.name)
+            log.print("Saving eFuse values to " + escape(file.name))
         if human_output and not value_only:
             summary_efuse.append(
                 ROW_FORMAT.replace("-50", "-12")
@@ -716,6 +762,7 @@ class BaseCommands(ABC):
                 base_value = e.get_meaning()
                 value = str(base_value)
                 if not readable:
+                    # replace value with '?' if not readable and all bits are 0
                     count_read_disable_bits = e.get_count_read_disable_bits()
                     if count_read_disable_bits == 2:
                         # On the C2 chip, BLOCK_KEY0 has two read protection bits [0, 1]
@@ -725,8 +772,21 @@ class BaseCommands(ABC):
                             if not e.is_readable(blk_part=i):
                                 v[i] = v[i].replace("0", "?")
                         value = "".join(v)
-                    else:
+                    elif e.get_bitstring().all(False):
                         value = value.replace("0", "?")
+
+                field_info = e.get_info()
+                # flag is set it means we show fields that are active
+                if active:
+                    is_active = (
+                        "[error]" in field_info
+                        or not e.get_bitstring().all(False)
+                        or not readable
+                        or not writeable
+                    )
+                    if not is_active:
+                        # skipping non-active fields
+                        continue
                 if (
                     human_output
                     and (not do_filtering or e.name in efuses_to_show)
@@ -735,7 +795,7 @@ class BaseCommands(ABC):
                     summary_efuse.append(
                         ROW_FORMAT
                         % (
-                            e.get_info(),
+                            field_info,
                             e.description[:50],
                             "\n  " if len(value) > 20 else "",
                             value,
@@ -786,13 +846,13 @@ class BaseCommands(ABC):
                 )
         if human_output:
             for line in summary_efuse:
-                log.print(line, file=file)
-            if file != sys.stdout:
-                file.close()
-                log.print("Done")
+                log.print(escape(line), file=file)
         elif format == "json":
             json.dump(json_efuse, file, sort_keys=True, indent=4)
             log.print("")
+        if file != sys.stdout:
+            file.close()
+            log.print("Done")
 
     def dump(self, format: str = "default", file_name: str | None = None):
         """
@@ -803,21 +863,22 @@ class BaseCommands(ABC):
                 - "default": Print the dump to the console.
                 - "split": Dump each eFuse block to a separate file.
                 - "joint": Dump all eFuse blocks to a single file.
+                - "token": Dump read area of efuses in EFSR token format.
             file_name: File to write the dump to. If not provided, the dump will
                 be printed to the console.
         """
         to_console = file_name is None
-        dump_file: BinaryIO | TextIO = sys.stdout
 
         def output_block_to_file(
-            block: base_fields.EfuseBlockBase, f: BinaryIO | TextIO, to_console: bool
-        ):
+            block: base_fields.EfuseBlockBase, f: BinaryIO | None
+        ) -> None:
+            # f is None for the console
             block_dump = BitStream(block.get_bitstring())
             block_dump.byteswap()
-            if to_console:
-                f.write(block_dump.hex + "\n")
+            if f is None:
+                sys.stdout.write(block_dump.hex + "\n")
             else:
-                block_dump.tofile(f)  # type: ignore
+                block_dump.tofile(f)
 
         if format == "default":
             if to_console:
@@ -833,23 +894,43 @@ class BaseCommands(ABC):
         if format == "split":
             # each eFuse block is placed into its own file
             for block in self.efuses.blocks:
-                if not to_console:
-                    fname, fextension = os.path.splitext(file_name)  # type: ignore
+                if file_name is None:
+                    output_block_to_file(block, None)
+                else:
+                    fname, fextension = os.path.splitext(file_name)
                     file_dump_name = f"{fname}{block.id}{fextension}"
-                    log.print(f"Dump eFuse block{block.id} -> {file_dump_name}")
-                    dump_file = open(file_dump_name, "wb")
-                output_block_to_file(block, dump_file, to_console)
-                if not to_console:
-                    dump_file.close()
+                    log.print(f"Dump eFuse block{block.id} -> {escape(file_dump_name)}")
+                    with open(file_dump_name, "wb") as dump_file:
+                        output_block_to_file(block, dump_file)
         elif format == "joint":
             # all eFuse blocks are stored in one file
-            if not to_console:
-                log.print(f"Dump eFuse blocks -> {file_name}")
-                dump_file = open(file_name, "wb")  # type: ignore
-            for block in self.efuses.blocks:
-                output_block_to_file(block, dump_file, to_console)
-            if not to_console:
-                dump_file.close()
+            if file_name is None:
+                for block in self.efuses.blocks:
+                    output_block_to_file(block, None)
+            else:
+                log.print(f"Dump eFuse blocks -> {escape(file_name)}")
+                with open(file_name, "wb") as dump_file:
+                    for block in self.efuses.blocks:
+                        output_block_to_file(block, dump_file)
+        elif format == "token":
+            errors_regs = self.efuses.REGS.ERRORS
+            token = EfsToken.build(
+                self.esp.CHIP_NAME,
+                self.esp.get_chip_revision(),
+                self.efuses.blocks,
+                [self.esp.read_reg(addr) for _, addr in enumerate(errors_regs)],
+                "EFSR",
+            )
+            if to_console:
+                log.print(token)
+            else:
+                if file_name is None:
+                    raise esptool.FatalError(
+                        "No file name provided for eFuse token dump"
+                    )
+                log.print(f"eFuse token dump -> {escape(str(file_name))}")
+                with open(file_name, "w") as f:
+                    f.write(token)
 
     def burn_efuse(self, name_value_pairs: dict[str, str], force: bool = False):
         """
@@ -907,7 +988,7 @@ class BaseCommands(ABC):
         log.print(f"\nBurning eFuses{attention}:")
         for efuse, new_value in zip(burn_efuses_list, new_value_list):
             log.print(
-                f"    - '{efuse.name}' ({efuse.description}) "
+                f"    - '{efuse.name}' ({escape(str(efuse.description))}) "
                 f"{efuse.get_bitstring()} -> {efuse.convert_to_bitstring(new_value)}"
             )
             efuse.save(new_value)
@@ -968,13 +1049,13 @@ class BaseCommands(ABC):
                     "Read back the burn value is not possible."
                 )
             else:
-                new_value = efuse.convert_to_bitstring(new_value)
+                new_bitstring = efuse.convert_to_bitstring(new_value)
                 burned_value = efuse.get_bitstring()
-                if burned_value != new_value:
+                if burned_value != new_bitstring:
                     log.print(
                         burned_value,
                         "->",
-                        new_value,
+                        new_bitstring,
                         f"Efuse {efuse.name} failed to burn. Protected?",
                     )
                     raise_error = True
@@ -1169,9 +1250,8 @@ class BaseCommands(ABC):
                     f"offset {offset}."
                 )
             log.print(
-                "[{:02}] {:20} size={:02} bytes, offset={:02} - > [{}].".format(
-                    block.id, block.name, len(data), offset, util.hexify(data, " ")
-                )
+                f"[{block.id:02d}] {block.name:20} size={len(data):02d} bytes, "
+                f"offset={offset:02d} -> [{util.hexify(data, ' ')}]"
             )
             block.save(data)
 
@@ -1299,9 +1379,14 @@ class BaseCommands(ABC):
         """
         raise esptool.FatalError("set_flash_voltage is not supported for this chip")
 
+    def calib_info(self):
+        """Display calibration data stored in eFuse."""
+        raise NotImplementedError("calib-info is not implemented for this chip")
+
     def adc_info(self):
-        """Display information about ADC calibration data stored in eFuse."""
-        raise NotImplementedError("adc-info is not implemented for this chip")
+        """Deprecated alias for :meth:`calib_info`."""
+        log.warn("Deprecated: adc_info() is deprecated. Use calib_info() instead.")
+        return self.calib_info()
 
     @abstractmethod
     def burn_key(self, *args, **kwargs):

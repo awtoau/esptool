@@ -9,9 +9,9 @@ import sys
 import time
 
 import reedsolo
-from bitstring import BitArray
 
 import esptool
+from espefuse.efuse.bitstring import BitArray
 from esptool.logger import log
 
 from .. import base_fields
@@ -88,21 +88,18 @@ class EspEfuses(base_fields.EspEfusesBase):
         self.efuses = self._convert_efuse_defs(self.Fields.EFUSES)
         self.efuses += self._convert_efuse_defs(self.Fields.KEYBLOCKS)
         if skip_connect:
-            self.efuses += self._convert_efuse_defs(
-                self.Fields.BLOCK2_CALIBRATION_EFUSES
-            )
+            self.efuses += self._convert_efuse_defs(self.Fields.CALIBRATION_EFUSES)
         else:
-            if self.get_block_version() >= 2:
-                self.efuses += self._convert_efuse_defs(
-                    self.Fields.BLOCK2_CALIBRATION_EFUSES
-                )
+            # Calibration data is present starting with BLK version 0.1.
+            if self.get_block_version() >= 1:
+                self.efuses += self._convert_efuse_defs(self.Fields.CALIBRATION_EFUSES)
             self.efuses += self._convert_efuse_defs(self.Fields.CALC)
 
     def _convert_efuse_defs(self, efuse_defs):
         return [EfuseField.convert(self, efuse) for efuse in efuse_defs]
 
     def _get_lazy_efuse_groups(self):
-        return [self.Fields.BLOCK2_CALIBRATION_EFUSES]
+        return [self.Fields.CALIBRATION_EFUSES]
 
     def read_coding_scheme(self):
         self.coding_scheme = self.REGS.CODING_SCHEME_RS
@@ -212,7 +209,6 @@ class EspEfuses(base_fields.EspEfusesBase):
             raise esptool.FatalError(
                 f"The eFuse supports only xtal=32M (xtal was {apb_freq}"
             )
-        # TODO: [ESP32H21] IDF-11506
 
     def get_coding_scheme_warnings(self, silent=False):
         """Check if the coding scheme has detected any errors."""
@@ -221,10 +217,7 @@ class EspEfuses(base_fields.EspEfusesBase):
         ret_fail = False
         for block in self.blocks:
             if block.id == 0:
-                words = [
-                    self.read_reg(self.REGS.EFUSE_RD_REPEAT_ERR0_REG + offs * 4)
-                    for offs in range(5)
-                ]
+                words = [self.read_reg(reg) for reg in self.REGS.BLOCK0_ERRORS]
                 block.err_bitarray.pos = 0
                 for word in reversed(words):
                     block.err_bitarray.overwrite(BitArray(f"uint:32={word}"))
@@ -281,9 +274,7 @@ class EfuseMacField(base_fields.EfuseMacFieldBase, EfuseField):
 
 
 class EfuseWafer(base_fields.EfuseWaferBase, EfuseField):
-    def get(self, from_read=True):
-        # TODO: [ESP32H21] IDF-11506
-        return 0
+    pass
 
 
 class EfuseKeyPurposeField(base_fields.EfuseKeyPurposeFieldBase, EfuseField):

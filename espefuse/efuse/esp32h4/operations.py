@@ -20,6 +20,7 @@ from ..base_operations import (
     TupleParameter,
     add_force_write_always,
     add_show_sensitive_info_option,
+    add_show_token,
     protect_options,
 )
 from . import fields
@@ -61,10 +62,10 @@ class ESP32H4Commands(BaseCommands):
         @protect_options
         @add_force_write_always
         @add_show_sensitive_info_option
+        @add_show_token
         @click.pass_context
         def burn_key_cli(ctx, **kwargs):
             """Burn the key block with the specified name"""
-            kwargs.pop("force_write_always")
             block, keyfile, keypurpose = zip(*kwargs.pop("block_keyfile_keypurpose"))
             kwargs["show_sensitive_info"] = ctx.show_sensitive_info
             self.burn_key(block, keyfile, keypurpose, **kwargs)
@@ -94,18 +95,21 @@ class ESP32H4Commands(BaseCommands):
         @protect_options
         @add_force_write_always
         @add_show_sensitive_info_option
+        @add_show_token
         @click.pass_context
         def burn_key_digest_cli(ctx, **kwargs):
-            kwargs.pop("force_write_always")
             block, keyfile, keypurpose = zip(*kwargs.pop("block_keyfile_keypurpose"))
             kwargs["show_sensitive_info"] = ctx.show_sensitive_info
             self.burn_key_digest(block, keyfile, keypurpose, **kwargs)
 
     ###################################### Commands ######################################
 
-    def adc_info(self):
-        # TODO: [ESP32H4] Add ADC info support
-        log.print("Not supported yet.")
+    def calib_info(self):
+        log.print("Block version:", self.efuses.get_block_version())
+        if self.efuses.get_block_version() >= 1:
+            for efuse in self.efuses:
+                if efuse.category == "calibration":
+                    log.print(f"{efuse.name:<30} = ", self.efuses[efuse.name].get())
 
     def burn_key(
         self,

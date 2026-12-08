@@ -29,8 +29,8 @@ class EfuseDefineRegisters(EfuseRegistersBase):
     EFUSE_CONF_REG = DR_REG_EFUSE_BASE + 0x1CC
     EFUSE_STATUS_REG = DR_REG_EFUSE_BASE + 0x1D0
     EFUSE_CMD_REG = DR_REG_EFUSE_BASE + 0x1D4
-    EFUSE_RD_RS_ERR0_REG = DR_REG_EFUSE_BASE + 0x1C0
-    EFUSE_RD_RS_ERR1_REG = DR_REG_EFUSE_BASE + 0x1C4
+    EFUSE_RD_RS_ERR0_REG = DR_REG_EFUSE_BASE + 0x190
+    EFUSE_RD_RS_ERR1_REG = DR_REG_EFUSE_BASE + 0x194
     EFUSE_RD_REPEAT_ERR0_REG = DR_REG_EFUSE_BASE + 0x17C
     EFUSE_RD_REPEAT_ERR1_REG = DR_REG_EFUSE_BASE + 0x180
     EFUSE_RD_REPEAT_ERR2_REG = DR_REG_EFUSE_BASE + 0x184
@@ -40,7 +40,7 @@ class EfuseDefineRegisters(EfuseRegistersBase):
     EFUSE_RD_TIM_CONF_REG = DR_REG_EFUSE_BASE + 0x1EC
     EFUSE_WR_TIM_CONF1_REG = DR_REG_EFUSE_BASE + 0x1F0
     EFUSE_WR_TIM_CONF2_REG = DR_REG_EFUSE_BASE + 0x1F4
-    EFUSE_DATE_REG = DR_REG_EFUSE_BASE + 0x1FC
+    EFUSE_DATE_REG = DR_REG_EFUSE_BASE + 0x198
     EFUSE_WRITE_OP_CODE = 0x5A5A
     EFUSE_READ_OP_CODE = 0x5AA5
     EFUSE_PGM_CMD_MASK = 0x3
@@ -78,6 +78,19 @@ class EfuseDefineRegisters(EfuseRegistersBase):
     EFUSE_DAC_NUM_S = 9
     EFUSE_DAC_NUM_M = 0xFF << EFUSE_DAC_NUM_S
 
+    BLOCK0_ERRORS = [
+        EFUSE_RD_REPEAT_ERR0_REG,
+        EFUSE_RD_REPEAT_ERR1_REG,
+        EFUSE_RD_REPEAT_ERR2_REG,
+        EFUSE_RD_REPEAT_ERR3_REG,
+        EFUSE_RD_REPEAT_ERR4_REG,
+    ]
+
+    ERRORS = BLOCK0_ERRORS + [
+        EFUSE_RD_RS_ERR0_REG,
+        EFUSE_RD_RS_ERR1_REG,
+    ]
+
 
 class EfuseDefineBlocks(EfuseBlocksBase):
     __base_rd_regs = EfuseDefineRegisters.DR_REG_EFUSE_BASE
@@ -96,7 +109,7 @@ class EfuseDefineBlocks(EfuseBlocksBase):
         ("BLOCK_KEY3",      ["BLOCK7"],  7,  __base_rd_regs + 0x0FC, __base_wr_regs, 26,   3,    8, "KEY_PURPOSE_3"),
         ("BLOCK_KEY4",      ["BLOCK8"],  8,  __base_rd_regs + 0x11C, __base_wr_regs, 27,   4,    8, "KEY_PURPOSE_4"),
         ("BLOCK_KEY5",      ["BLOCK9"],  9,  __base_rd_regs + 0x13C, __base_wr_regs, 28,   5,    8, "KEY_PURPOSE_5"),
-        ("BLOCK_SYS_DATA2", ["BLOCK10"], 10, __base_rd_regs + 0x15C, __base_wr_regs, 29,   6,    8, None),
+        ("BLOCK_SYS_DATA2", ["BLOCK10"], 10, __base_rd_regs + 0x15C, __base_wr_regs, 29,   None, 8, None),
     ]
     # fmt: on
 
@@ -117,7 +130,7 @@ class EfuseDefineFields(EfuseFieldsBase):
         # List of efuse fields from TRM the chapter eFuse Controller.
         self.EFUSES = []
         self.KEYBLOCKS = []
-        self.BLOCK2_CALIBRATION_EFUSES = []
+        self.CALIBRATION_EFUSES = []
         self.CALC = []
 
         dir_name = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +143,19 @@ class EfuseDefineFields(EfuseFieldsBase):
         super().__init__(e_desc, extend_efuse_table)
 
         for i, efuse in enumerate(self.ALL_EFUSES):
+            if efuse.name in [
+                "PVT_DRVB",
+                "TEMP_CALI",
+                "VDD_3V4_DOUT",
+                "ACTIVE_DCDC_1V25",
+                "ACTIVE_DCDC_1V55",
+                "SLP_DCDC",
+                "RXIQ_VERSION",
+                "RXIQ_0",
+                "RXIQ_1",
+            ]:
+                efuse.category = "calibration"
+
             if efuse.name in [
                 "BLOCK_USR_DATA",
                 "BLOCK_KEY0",
@@ -147,7 +173,7 @@ class EfuseDefineFields(EfuseFieldsBase):
                 self.ALL_EFUSES[i] = None
 
             elif efuse.category == "calibration":
-                self.BLOCK2_CALIBRATION_EFUSES.append(efuse)
+                self.CALIBRATION_EFUSES.append(efuse)
                 self.ALL_EFUSES[i] = None
 
         self.CALC.append(

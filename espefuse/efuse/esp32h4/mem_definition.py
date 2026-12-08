@@ -78,6 +78,19 @@ class EfuseDefineRegisters(EfuseRegistersBase):
     EFUSE_DAC_NUM_S = 9
     EFUSE_DAC_NUM_M = 0xFF << EFUSE_DAC_NUM_S
 
+    BLOCK0_ERRORS = [
+        EFUSE_RD_REPEAT_ERR0_REG,
+        EFUSE_RD_REPEAT_ERR1_REG,
+        EFUSE_RD_REPEAT_ERR2_REG,
+        EFUSE_RD_REPEAT_ERR3_REG,
+        EFUSE_RD_REPEAT_ERR4_REG,
+    ]
+
+    ERRORS = BLOCK0_ERRORS + [
+        EFUSE_RD_RS_ERR0_REG,
+        EFUSE_RD_RS_ERR1_REG,
+    ]
+
 
 class EfuseDefineBlocks(EfuseBlocksBase):
     __base_rd_regs = EfuseDefineRegisters.DR_REG_EFUSE_BASE
@@ -120,7 +133,7 @@ class EfuseDefineFields(EfuseFieldsBase):
         self.KEYBLOCKS = []
 
         # if BLK_VERSION_MINOR is 1, these efuse fields are in BLOCK2
-        self.BLOCK2_CALIBRATION_EFUSES = []
+        self.CALIBRATION_EFUSES = []
 
         self.CALC = []
 
@@ -134,6 +147,22 @@ class EfuseDefineFields(EfuseFieldsBase):
         super().__init__(e_desc, extend_efuse_table)
 
         for i, efuse in enumerate(self.ALL_EFUSES):
+            if efuse.name in [
+                "PVT_DRVB",
+                "ADJUST_1V2",
+                "ADJUST_1V8",
+                "ACTIVE_DCDC_1V25",
+                "ACTIVE_DCDC_1V35",
+                "SLP_DCDC",
+                "VDD_3V4_DOUT",
+                "INITCODE_DIFF_1P8_3P3",
+                "HI_DOUT_DIFF_1P8_3P3",
+                "RXIQ_VERSION",
+                "RXIQ_0",
+                "RXIQ_1",
+            ]:
+                efuse.category = "calibration"
+
             if efuse.name in [
                 "BLOCK_USR_DATA",
                 "BLOCK_KEY0",
@@ -151,7 +180,7 @@ class EfuseDefineFields(EfuseFieldsBase):
                 self.ALL_EFUSES[i] = None
 
             elif efuse.category == "calibration":
-                self.BLOCK2_CALIBRATION_EFUSES.append(efuse)
+                self.CALIBRATION_EFUSES.append(efuse)
                 self.ALL_EFUSES[i] = None
 
         self.CALC.append(

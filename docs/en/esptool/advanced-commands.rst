@@ -1,5 +1,3 @@
-{IDF_TARGET_BOOTLOADER_OFFSET:default="0x0", esp32="0x1000", esp32s2="0x1000", esp32p4="0x2000", esp32c5="0x2000"}
-
 .. _advanced-commands:
 
 Advanced Commands
@@ -53,7 +51,7 @@ The ``load-ram`` command allows the loading of an executable binary image (creat
 
 ::
 
-    esptool --no-stub load-ram ./test/images/helloworld-esp8266.bin
+    esptool --no-stub load-ram my_esp_app.bin
 
 .. note::
 
@@ -135,7 +133,7 @@ The Serial Flash Discoverable Parameters (SFDP) store essential vendor-specific 
 
 This will read 4 bytes from SFDP address 16.
 
-.. only:: not esp8266 and not esp32
+.. only:: SECURITY_INFO_SUPPORTED
 
     .. _get-security-info:
 
@@ -148,6 +146,41 @@ This will read 4 bytes from SFDP address 16.
 
         esptool get_security_info
 
+.. only:: esp32s31
+
+    .. _verify-sdc-certificate:
+
+    Verify SDC Certificate: ``verify-sdc-certificate``
+    ---------------------------------------------------
+
+    The ``verify-sdc-certificate`` command verifies a Secure Debug Controller (SDC) certificate file against the connected ESP device. After successful verification, the Secure Debug Controller opens relevant debug interfaces as per the certificate.
+
+    ::
+
+        esptool -p $PORT --no-stub verify-sdc-certificate sdc_certificate.bin
+
+    This command works with the ROM bootloader and must be run with ``--no-stub``: a locked SDC device only accepts ROM bootloader commands and rejects the flasher stub upload. If ``--no-stub`` is omitted, esptool stops with an error asking you to add it. The command automatically skips chip version checks and operates in SDC mode to avoid communication issues.
+
+    .. note::
+
+        The chip must be connected and in download mode for this command to work. This command is typically used as part of the secure debug access control workflow.
+
+    .. _read-sdc-chip-info:
+
+    Read SDC Chip Info: ``read-sdc-chip-info``
+    ---------------------------------------------------
+
+    The ``read-sdc-chip-info`` command communicates with the connected ESP32 device to obtain chip-specific information required for Secure Debug Controller (SDC) certificate generation.
+
+    ::
+
+        esptool -p $PORT --no-stub read-sdc-chip-info
+
+    This command works with the ROM bootloader and must be run with ``--no-stub``: a locked SDC device only accepts ROM bootloader commands and rejects the flasher stub upload. If ``--no-stub`` is omitted, esptool stops with an error asking you to add it. By default the chip info is written to ``chip_info.bin`` (run ``esptool read-sdc-chip-info -h`` for options). The command automatically skips chip version checks and operates in SDC mode to avoid communication issues.
+
+    .. note::
+
+        The chip must be connected and in download mode for this command to work. The generated chip info file is typically used as input for creating SDC certificates. When using verbose mode (``-v``), the command will display the generated chip information values.
 
 .. only:: esp8266
 

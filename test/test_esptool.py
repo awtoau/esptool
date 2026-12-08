@@ -20,6 +20,7 @@
 # options. The --preload-port needs to be connected to a USB-to-UART bridge,
 # while --port needs to be connected to the USB-Serial/JTAG peripheral.
 
+import contextlib
 import os
 import os.path
 import random
@@ -35,8 +36,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+pytestmark = pytest.mark.linux_host_test
+
 # Link command line options --port, --chip, --baud, --with-trace, and --preload-port
 from conftest import (
+    IMAGES_FIXTURES_DIR,
     arg_baud,
     arg_chip,
     arg_port,
@@ -46,12 +50,13 @@ from conftest import (
 )
 
 try:
+    from esp_pylib.errors import PortVidPidNotFoundError
+
     import espefuse
     import esptool
     from esptool import FatalError
     from esptool.cmds import (
         attach_flash,
-        detect_chip,
         erase_flash,
         flash_id,
         image_info,
@@ -64,6 +69,7 @@ try:
         version,
         write_flash,
     )
+    from esptool.loader import TROUBLESHOOTING_GUIDE_URL, ESPLoader
 except ImportError:
     need_to_install_package_err()
 
@@ -159,9 +165,96 @@ class ESPRFC2217Server:
         self.p.terminate()
 
 
-# Re-run all tests at least once if failure happens in USB-JTAG/Serial
-@pytest.mark.flaky(reruns=1, condition=arg_preload_port is not False)
-class EsptoolTestCase:
+class EsptoolRunError(subprocess.CalledProcessError):
+    # pytest-rerunfailures matches only_rerun against "<type>: <str(exception)>".
+    # CalledProcessError's text lacks the esptool error, so carry the tail of
+    # the output. The tail holds several lines because some esptool errors span
+    # more than one: the port-lock cause is the second line of the "Could not
+    # open" FatalError message. Subclassing keeps
+    # pytest.raises(CalledProcessError) working.
+    def __str__(self):
+        out = (self.output or b"").decode(errors="replace").splitlines()
+        tail = [ln for ln in out if ln.strip()][-5:]
+        return super().__str__() + " | " + " | ".join(tail)
+
+
+# Rerun serial-link and port faults only. Assertion errors (regressions) and
+# connect failures of an unreachable board ("Wrong boot mode", "Failed to
+# connect") are left out: an outage lasts hours and rerunning every test would
+# multiply the job time. A missing port device is left out for the same reason;
+# on the USB-Serial/JTAG jobs (--preload-port) the tests wait briefly for it
+# instead (wait_for_port). An assertion is still rerun when its message quotes
+# esptool output that matches. For run_esptool_error, this holds only when the
+# caller asserts on the returned output and pytest's shortened repr of that
+# output still contains the matching text. run_esptool_error accepts exit codes
+# 1 and 2, and esptool exits with one of them on every transport error. A
+# caller that ignores the output therefore passes on a port lock without
+# testing anything.
+#
+# "Digest mismatch" and "Corrupt data" come only from the stub's read-flash
+# checks. A stub bug that sometimes breaks read framing therefore looks the
+# same as line noise, and an MR pipeline can pass it on an in-job rerun. The
+# stub canary can also pass it on its own rerun (ci/canary_pytest.py).
+TRANSPORT_ERRORS = [
+    r"Could not exclusively lock port",
+    r"Input/output error",
+    r"Digest mismatch",
+    r"Checksum error",
+    r"Serial data stream stopped",
+    r"Invalid SLIP escape",
+    r"Corrupt data",
+    r"No more data to read",
+    # pySerial's SerialException when a USB device disconnects during a read
+    r"device reports readiness to read but returned no data",
+    # Anchored to the start of the error so that the connect-failure form of an
+    # outage ("occurred: Failed to connect to X: Invalid head of packet") does
+    # not match. "occurred:" is esptool's CLI prefix, "FatalError:" the
+    # in-process one, and attach_flash wraps the error as "Unable to verify
+    # flash chip connection (<error>)."
+    r"(occurred: |FatalError: |flash chip connection \()Invalid head of packet",
+    r"(occurred: |FatalError: |flash chip connection \()"
+    r"Packet content transfer stopped",
+]
+
+# The stub canary compares failed tests against the committed stubs itself
+# (ci/canary_pytest.py). When at most 5 tests failed, it reruns them once with
+# the fresh stubs. The in-job reruns are turned off there for three reasons. A
+# fresh stub that sometimes fails with a transport error is reported when both
+# canary attempts fail; with the in-job reruns, all 6 runs would have to fail.
+# First-run failures stay in report-first.xml. Rerun time stays out of the
+# duration estimate in canary_pytest.py.
+RERUN_ENABLED = os.environ.get("STUB_CANARY") != "1"
+# pytest-rerunfailures before 16.6.1 did not restore the finalizers it had
+# suspended for a rerun when condition was False, so teardown_class ran after
+# the first test of the next class. pyproject.toml requires 16.7, but an
+# existing environment can still hold an older plugin, so the count is set to
+# 0 as well.
+RERUNS = 2 if RERUN_ENABLED else 0
+
+# USB-Serial/JTAG ports disappear for a moment while the chip re-enumerates
+# after a reset. Kept short because during a board outage every test waits.
+PORT_WAIT_S = 3.0
+
+
+def wait_for_port(port):
+    # A USB-to-UART bridge port stays present across a chip reset, so a wait
+    # would only add time there and in host tests that pass a nonexistent port.
+    # USB-OTG jobs re-enumerate too, but pass no --preload-port. They rely on a
+    # fixed sleep after each run_esptool call and on skipping tests that reset
+    # the chip. Only device paths can be checked; COM ports and rfc2217:// URLs
+    # cannot.
+    if not arg_preload_port or not port or not str(port).startswith("/dev/"):
+        return
+    deadline = monotonic() + PORT_WAIT_S
+    while not os.path.exists(port) and monotonic() < deadline:
+        sleep(0.1)
+
+
+# Host test classes that need these helpers derive from this class instead of
+# EsptoolTestCase. pytest collects class marks along the MRO with the base
+# class first, so a flaky(reruns=0) on a subclass would not override the rerun
+# mark.
+class EsptoolHelpers:
     def run_espsecure(self, args):
         cmd = [sys.executable, "-m", "espsecure"] + args.split(" ")
         print("\nExecuting {}...".format(" ".join(cmd)))
@@ -204,8 +297,10 @@ class EsptoolTestCase:
                 )
                 return output.decode("utf-8")
             except subprocess.CalledProcessError as e:
-                print(e.output.decode("utf-8"))
-                raise e
+                print(e.output.decode("utf-8", errors="replace"))
+                # from None: the chained CalledProcessError would print the
+                # same failure twice in the -sv log.
+                raise EsptoolRunError(e.returncode, e.cmd, e.output, e.stderr) from None
 
         try:
             # Used for flasher_stub/run_tests_with_stub.sh
@@ -240,6 +335,7 @@ class EsptoolTestCase:
                 "esp32s3",
                 "esp32c6",
                 "esp32h2",
+                "esp32h21",
                 "esp32p4",
                 "esp32c5",
                 "esp32c61",
@@ -250,15 +346,17 @@ class EsptoolTestCase:
             preload_cmd = base_cmd + [
                 "--no-stub",
                 "load-ram",
-                f"{TEST_DIR}/images/ram_helloworld/helloworld-{arg_chip}.bin",
+                f"{IMAGES_FIXTURES_DIR}/ram_helloworld/helloworld-{arg_chip}.bin",
             ]
             print("\nPreloading dummy binary to disable RTC watchdog...")
+            wait_for_port(arg_preload_port)
             run_esptool_process(preload_cmd)
             print("Dummy binary preloaded successfully.")
             sleep(0.3)  # Wait for the app to run and port to appear
 
         # Run the command
         print(f'\nRunning the "{args}" command...')
+        wait_for_port(port)
         output = run_esptool_process(full_cmd)
         print(output)  # for more complete stdout logs on failure
 
@@ -266,6 +364,12 @@ class EsptoolTestCase:
             sleep(0.5)  # Wait for the port to enumerate between tests
 
         return output
+
+    def connect_esp(self, port=arg_port, **kwargs):
+        # esptool.connect_esp opens the port in the pytest process, where
+        # run_esptool's wait does not apply.
+        wait_for_port(port)
+        return esptool.connect_esp(port=port, **kwargs)
 
     def run_esptool_error(self, args, baud=arg_baud, chip=arg_chip, port=arg_port):
         """
@@ -352,6 +456,7 @@ class EsptoolTestCase:
         # when the port is opened by the following function.
         # As a result, if an app loaded to RAM, it has a chance to run and send
         # "Hello world" data without unwanted chip reset.
+        wait_for_port(arg_port)
         with serial.serial_for_url(arg_port, arg_baud, rtscts=True) as p:
             p.timeout = 5
             output = p.read(200)
@@ -359,11 +464,27 @@ class EsptoolTestCase:
             assert any(item in output for item in expected_out)
 
 
+# An immediate rerun hit the same port lock, so the rerun waits first. The 5 s
+# delay is a guess; its effect is not measured yet.
+@pytest.mark.flaky(
+    reruns=RERUNS,
+    reruns_delay=5,
+    only_rerun=TRANSPORT_ERRORS,
+    condition=RERUN_ENABLED,
+)
+class EsptoolTestCase(EsptoolHelpers):
+    pass
+
+
 @pytest.mark.skipif(arg_chip != "esp32", reason="ESP32 only")
 class TestFlashEncryption(EsptoolTestCase):
     def valid_key_present(self):
+        # Open the port outside try: if it fails, finally would raise
+        # UnboundLocalError, which pytest would report as the failure, with the
+        # port error only as its context.
+        wait_for_port(arg_port)
+        esp = esptool.ESP32ROM(arg_port)
         try:
-            esp = esptool.ESP32ROM(arg_port)
             esp.connect()
             efuse_cls = espefuse.init_commands(esp=esp)
             blk1_rd_en = efuse_cls.efuses["BLOCK1"].is_readable()
@@ -496,27 +617,41 @@ class TestFlashEncryption(EsptoolTestCase):
         if self.valid_key_present() is True:
             pytest.skip("Valid encryption key already programmed, aborting the test")
 
-        output = self.run_esptool(
-            f"write-flash --encrypt --ignore-flash-enc-efuse --{compression} "
-            "0x10000 images/ram_helloworld/helloworld-esp32_edit.bin"
-        )
+        # A copy of the image with the same length and one byte of its appended
+        # SHA-256 changed, so that the readback cannot match the original
+        image_path = IMAGES_FIXTURES_DIR / "ram_helloworld" / "helloworld-esp32.bin"
+        image = bytearray(image_path.read_bytes())
+        image[-1] ^= 0xFF
+        edited_bin = tempfile.NamedTemporaryFile(delete=False, suffix=".bin")
+        try:
+            edited_bin.write(image)
+            edited_bin.close()
 
-        if compression == "compress":
-            # Verify that compression was actually used
-            assert "compressed" in output, (
-                "Compression was not used - output should contain 'compressed'"
-            )
-            # Check for the pattern "Wrote X bytes (Y compressed)"
-            # which indicates compression was used
-            match = re.search(r"Wrote (\d+) bytes \((\d+) compressed\)", output)
-            assert match is not None, (
-                "Compression output format not found. "
-                "Expected pattern: 'Wrote X bytes (Y compressed)'"
+            output = self.run_esptool(
+                f"write-flash --encrypt --ignore-flash-enc-efuse --{compression} "
+                f"0x10000 {edited_bin.name}"
             )
 
-        self._read_and_compare_encrypted_file(
-            0x10000, "images/ram_helloworld/helloworld-esp32.bin", should_match=False
-        )
+            if compression == "compress":
+                # Verify that compression was actually used
+                assert "compressed" in output, (
+                    "Compression was not used - output should contain 'compressed'"
+                )
+                # Check for the pattern "Wrote X bytes (Y compressed)"
+                # which indicates compression was used
+                match = re.search(r"Wrote (\d+) bytes \((\d+) compressed\)", output)
+                assert match is not None, (
+                    "Compression output format not found. "
+                    "Expected pattern: 'Wrote X bytes (Y compressed)'"
+                )
+
+            self._read_and_compare_encrypted_file(
+                0x10000,
+                "images/ram_helloworld/helloworld-esp32.bin",
+                should_match=False,
+            )
+        finally:
+            os.unlink(edited_bin.name)
 
 
 class TestFlashing(EsptoolTestCase):
@@ -761,6 +896,12 @@ class TestFlashing(EsptoolTestCase):
         esp = MagicMock()
         esp.get_flash_encryption_enabled.return_value = flash_encryption_enabled
         esp.get_encrypted_download_disabled.return_value = encrypted_download_disabled
+        esp.get_flash_crypt_config.return_value = None
+        esp.is_flash_encryption_key_valid.return_value = True
+        esp.FLASH_ENCRYPTED_WRITE_ALIGN = 16
+        esp.FLASH_SECTOR_SIZE = 0x1000
+        esp.FLASH_WRITE_SIZE = 0x4000
+        esp.WRITE_FLASH_ATTEMPTS = 2
         esp.CHIP_NAME = "esp32"
         esp.IMAGE_CHIP_ID = 0
         esp.secure_download_mode = False
@@ -813,6 +954,44 @@ class TestFlashing(EsptoolTestCase):
             assert "download manual encrypt disabled" not in str(e)
         except Exception:
             pass
+
+    @pytest.mark.quick_test
+    @pytest.mark.host_test
+    def test_write_flash_encrypt_files_checks_encrypted_addresses(self, capsys):
+        """
+        --encrypt-files must validate the files that are actually encrypted:
+        an encrypted write requires a 16-byte aligned flash address.
+        """
+        esp = self._esp_mock_for_encryption_check(False, False)
+        with pytest.raises(FatalError, match="Can't perform encrypted flash write"):
+            write_flash(
+                esp,
+                [(0x1000, b"\x00" * 16)],
+                encrypt_files=[(0x2001, b"\x00" * 16)],
+            )
+        # the rejected file must be the encrypted one, not the plaintext one
+        assert "0x2001" in capsys.readouterr().err
+
+    @pytest.mark.quick_test
+    @pytest.mark.host_test
+    def test_write_flash_encrypt_files_allows_unaligned_plaintext(self, capsys):
+        """
+        A plaintext file at a non-16-byte-aligned address is allowed (esptool
+        pads it), so it must not trigger the encrypted-write alignment check
+        when --encrypt-files is used.
+        """
+        esp = self._esp_mock_for_encryption_check(False, False)
+        try:
+            write_flash(
+                esp,
+                [(0x1001, b"\x00" * 16)],
+                encrypt_files=[(0x2000, b"\x00" * 16)],
+            )
+        except FatalError as e:
+            assert "Can't perform encrypted flash write" not in str(e)
+        except Exception:
+            pass  # the flash protocol itself needs a real device
+        assert "not 16 byte aligned" not in capsys.readouterr().err
 
     def test_write_no_overlap(self):
         output = self.run_esptool(
@@ -907,13 +1086,24 @@ class TestFlashing(EsptoolTestCase):
         arg_chip == "esp32s3", reason="This is a valid ESP32-S3 image, would pass"
     )
     def test_write_image_for_another_target(self):
+        bl_offset = esptool.CHIP_DEFS[arg_chip].BOOTLOADER_FLASH_OFFSET
+        padding_offset = bl_offset + 0x1000
         output = self.run_esptool_error(
-            "write-flash 0x0 images/esp32s3_header.bin 0x1000 images/one_kb.bin"
+            f"write-flash {bl_offset:#x} images/esp32s3_header.bin "
+            f"{padding_offset:#x} images/one_kb.bin"
         )
-        assert "Unexpected chip ID in image." in output
-        assert "value was 9. Is this image for a different chip model?" in output
         assert "'images/esp32s3_header.bin' is not an " in output
-        assert "image. Use the force argument to flash anyway." in output
+        assert "image. Use --force to flash anyway." in output
+
+    @pytest.mark.skipif(
+        arg_chip in ["esp8266", "esp32s3"],
+        reason="Requires a foreign ESP32-S3 image",
+    )
+    def test_write_image_for_another_target_outside_bootloader(self):
+        """Foreign chip image outside the bootloader: note printed, flash verified"""
+        output = self.run_esptool("write-flash 0x10000 images/esp32s3_header.bin")
+        expected_chip = esptool.CHIP_DEFS[arg_chip].CHIP_NAME
+        assert f"'images/esp32s3_header.bin' is not an {expected_chip} image" in output
 
     @pytest.mark.skipif(
         arg_chip == "esp8266", reason="chip_id field exist in ESP32 and later images"
@@ -922,26 +1112,43 @@ class TestFlashing(EsptoolTestCase):
         arg_chip != "esp32s3", reason="This check happens only on a valid image"
     )
     def test_write_image_for_another_revision(self):
+        bl_offset = esptool.CHIP_DEFS[arg_chip].BOOTLOADER_FLASH_OFFSET
+        padding_offset = bl_offset + 0x1000
         output = self.run_esptool_error(
-            "write-flash 0x0 images/one_kb.bin 0x1000 images/esp32s3_header.bin"
+            f"write-flash {bl_offset:#x} images/esp32s3_header.bin "
+            f"{padding_offset:#x} images/one_kb.bin"
         )
         assert "'images/esp32s3_header.bin' requires chip revision 10" in output
         assert "or higher (this chip is revision" in output
-        assert "Use the force argument to flash anyway." in output
+        assert "Use --force to flash anyway." in output
+
+    @pytest.mark.skipif(
+        arg_chip != "esp32s3", reason="Requires a valid image with a newer revision"
+    )
+    def test_write_image_for_another_revision_outside_bootloader(self):
+        """Wrong revision image outside the bootloader: note printed, flash verified"""
+        output = self.run_esptool("write-flash 0x10000 images/esp32s3_header.bin")
+        assert (
+            "'images/esp32s3_header.bin' requires chip revision 10 or higher "
+            "(this chip is revision" in output
+        )
 
     @pytest.mark.skipif(
         arg_chip != "esp32c3", reason="This check happens only on a valid image"
     )
     def test_flash_with_min_max_rev(self):
         """Use min/max_rev_full field to specify chip revision"""
+        bl_offset = esptool.CHIP_DEFS[arg_chip].BOOTLOADER_FLASH_OFFSET
+        padding_offset = bl_offset + 0x1000
         output = self.run_esptool_error(
-            "write-flash 0x0 images/one_kb.bin 0x1000 images/esp32c3_header_min_rev.bin"
+            f"write-flash {bl_offset:#x} images/esp32c3_header_min_rev.bin "
+            f"{padding_offset:#x} images/one_kb.bin"
         )
         assert (
             "'images/esp32c3_header_min_rev.bin' "
-            "requires chip revision in range [v2.55 - max rev not set]" in output
+            "requires chip revision v2.55 or higher" in output
         )
-        assert "Use the force argument to flash anyway." in output
+        assert "Use --force to flash anyway." in output
 
     @pytest.mark.quick_test
     def test_erase_before_write(self):
@@ -977,6 +1184,7 @@ class TestFlashing(EsptoolTestCase):
         faster = re.search(r"(\d+(\.\d+)?)\s+seconds", output)
         assert faster, "Duration summary not found in the output"
 
+        wait_for_port(arg_port)
         with esptool.cmds.detect_chip(
             port=arg_port, connect_mode="no-reset"
         ) as reg_mod:
@@ -1006,6 +1214,7 @@ class TestFlashing(EsptoolTestCase):
     def test_flash_watchdogs(self):
         RTC_WDT_ENABLE = 0xC927FA00  # Valid only for ESP32-C3
 
+        wait_for_port(arg_port)
         with esptool.cmds.detect_chip(port=arg_port) as reg_mod:
             # Enable RTC WDT
             reg_mod.write_reg(
@@ -1033,6 +1242,7 @@ class TestFlashing(EsptoolTestCase):
 
         sleep(10)  # Wait if RTC WDT triggers
 
+        wait_for_port(arg_port)
         with esptool.cmds.detect_chip(
             port=arg_port, connect_mode="no-reset"
         ) as reg_mod:
@@ -1287,10 +1497,16 @@ class TestSecurityInfo(EsptoolTestCase):
         if arg_chip != "esp32c2":
             assert "Key Purposes" in res
         if arg_chip != "esp32s2":
+            # Connect outside try: if it fails, finally would raise
+            # UnboundLocalError, which pytest would report as the failure, with the
+            # connect error only as its context.
+            esp = self.connect_esp(
+                port=arg_port,
+                chip=arg_chip,
+                initial_baud=115200,
+                connect_attempts=10,
+            )
             try:
-                esp = esptool.get_default_connected_device(
-                    [arg_port], arg_port, 10, 115200, arg_chip
-                )
                 assert f"Chip ID: {esp.IMAGE_CHIP_ID}" in res
                 assert "API Version" in res
             finally:
@@ -1631,8 +1847,13 @@ class TestMemoryOperations(EsptoolTestCase):
         Return a RAM address suitable for memory read/write tests.
         ESP32-P4 has different RAM ranges. Address 0x4FF90000 is just
         inside the range and unused.
+        ESP32-S31 uses 0x2F070000 near the end of HP SRAM, below the ROM stack.
         """
-        return 0x4FF90000 if arg_chip == "esp32p4" else 0x400C0000
+        if arg_chip == "esp32p4":
+            return 0x4FF90000
+        if arg_chip == "esp32s31":
+            return 0x2F070000
+        return 0x400C0000
 
     def test_memory_write(self, test_address):
         output = self.run_esptool(f"write-mem {test_address:#X} 0xabad1dea 0x0000ffff")
@@ -1719,12 +1940,16 @@ class TestKeepImageSettings(EsptoolTestCase):
 
 
 @pytest.mark.skipif(
+    arg_chip == "esp32h21",
+    reason="No RAM helloworld binary available for ESP32-H21.",
+)
+@pytest.mark.skipif(
     arg_chip in ["esp32s2", "esp32s3", "esp32p4"],
-    reason="Not supported on targets with USB-CDC.",
+    reason="Not supported on targets with USB-OTG.",
 )
 class TestLoadRAM(EsptoolTestCase):
-    # flashing an application not supporting USB-CDC will make
-    # /dev/ttyACM0 disappear and USB-CDC tests will not work anymore
+    # flashing an application not supporting USB-OTG will make
+    # /dev/ttyACM0 disappear and USB-OTG tests will not work anymore
 
     def verify_output(self, expected_out: list[bytes]):
         """Verify that at least one element of expected_out is in serial output"""
@@ -1734,6 +1959,7 @@ class TestLoadRAM(EsptoolTestCase):
         # when the port is opened by the following function.
         # As a result, the app loaded to RAM has a chance to run and send
         # "Hello world" data without unwanted chip reset.
+        wait_for_port(arg_port)
         with serial.serial_for_url(arg_port, arg_baud, rtscts=True) as p:
             p.timeout = 5
             output = p.read(100)
@@ -1748,9 +1974,7 @@ class TestLoadRAM(EsptoolTestCase):
         "Hello world!\n" to the serial port.
         """
         self.run_esptool(f"load-ram images/ram_helloworld/helloworld-{arg_chip}.bin")
-        self.verify_output(
-            [b"Hello world!", b'\xce?\x13\x05\x04\xd0\x97A\x11"\xc4\x06\xc67\x04']
-        )
+        self.verify_output([b"Hello world!"])
 
     def test_load_ram_hex(self):
         """Verify load-ram command with hex file as input
@@ -1767,9 +1991,24 @@ class TestLoadRAM(EsptoolTestCase):
             # make sure file is closed before running next command (mainly for Windows)
             os.close(fd)
             self.run_esptool(f"load-ram {f}")
-            self.verify_output(
-                [b"Hello world!", b'\xce?\x13\x05\x04\xd0\x97A\x11"\xc4\x06\xc67\x04']
-            )
+            self.verify_output([b"Hello world!"])
+        finally:
+            os.unlink(f)
+
+    @pytest.mark.skipif(arg_chip == "esp8266", reason="ESP8266 images have no chip ID")
+    def test_load_ram_for_another_target(self):
+        """Image with a foreign chip ID: warning printed, image still loaded"""
+        with open(f"images/ram_helloworld/helloworld-{arg_chip}.bin", "rb") as f:
+            image = bytearray(f.read())
+        image[12:14] = struct.pack("<H", 0xFFFF)  # chip ID field, unused by any chip
+        fd, f = tempfile.mkstemp(suffix=".bin")
+        try:
+            os.write(fd, image)
+            os.close(fd)
+            output = self.run_esptool(f"load-ram {f}")
+            expected_chip = esptool.CHIP_DEFS[arg_chip].CHIP_NAME
+            assert f"is not an {expected_chip} image" in output
+            self.verify_output([b"Hello world!"])
         finally:
             os.unlink(f)
 
@@ -1937,7 +2176,6 @@ class TestUSBMode(EsptoolTestCase):
             assert expected_usb_mode in output
 
 
-@pytest.mark.flaky(reruns=5)
 @pytest.mark.skipif(
     "ESPTOOL_TEST_USB_OTG" in os.environ or arg_preload_port is not False,
     reason="USB-to-UART bridge only",
@@ -2033,19 +2271,31 @@ class TestReadWriteMemory(EsptoolTestCase):
             esp._port.close()
 
     def test_read_write_memory_rom(self):
+        # Connect outside try: if it fails, finally would raise
+        # UnboundLocalError, which pytest would report as the failure, with the
+        # connect error only as its context.
+        esp = self.connect_esp(
+            port=arg_port,
+            chip=arg_chip,
+            initial_baud=115200,
+            connect_attempts=10,
+        )
         try:
-            esp = esptool.get_default_connected_device(
-                [arg_port], arg_port, 10, 115200, arg_chip
-            )
             self._test_read_write(esp)
         finally:
             esp._port.close()
 
     def test_read_write_memory_stub(self):
+        # Connect outside try: if it fails, finally would raise
+        # UnboundLocalError, which pytest would report as the failure, with the
+        # connect error only as its context.
+        esp = self.connect_esp(
+            port=arg_port,
+            chip=arg_chip,
+            initial_baud=115200,
+            connect_attempts=10,
+        )
         try:
-            esp = esptool.get_default_connected_device(
-                [arg_port], arg_port, 10, 115200, arg_chip
-            )
             esp = esp.run_stub()
             self._test_read_write(esp)
         finally:
@@ -2065,21 +2315,32 @@ class TestReadWriteMemory(EsptoolTestCase):
         assert f"After flash memory status:   {match.group(1)}" in res
 
     def test_read_chip_description(self):
+        # Connect outside try: if it fails, finally would raise
+        # UnboundLocalError, which pytest would report as the failure, with the
+        # connect error only as its context.
+        esp = self.connect_esp(
+            port=arg_port,
+            chip=arg_chip,
+            initial_baud=115200,
+            connect_attempts=10,
+        )
         try:
-            esp = esptool.get_default_connected_device(
-                [arg_port], arg_port, 10, 115200, arg_chip
-            )
             chip = esp.get_chip_description()
             assert "unknown" not in chip.lower()
         finally:
             esp._port.close()
 
     def test_read_get_chip_features(self):
+        # Connect outside try: if it fails, finally would raise
+        # UnboundLocalError, which pytest would report as the failure, with the
+        # connect error only as its context.
+        esp = self.connect_esp(
+            port=arg_port,
+            chip=arg_chip,
+            initial_baud=115200,
+            connect_attempts=10,
+        )
         try:
-            esp = esptool.get_default_connected_device(
-                [arg_port], arg_port, 10, 115200, arg_chip
-            )
-
             if hasattr(esp, "get_flash_cap") and esp.get_flash_cap() == 0:
                 esp.get_flash_cap = MagicMock(return_value=1)
             if hasattr(esp, "get_psram_cap") and esp.get_psram_cap() == 0:
@@ -2098,17 +2359,17 @@ class TestReadWriteMemory(EsptoolTestCase):
     "can't reset out of bootloader",
 )
 class TestReset(EsptoolTestCase):
+    # On esp32c5_32mb the serial read after the watchdog reset sometimes gets no
+    # bytes, and a manual job retry passed in 9 of 9 cases. The cause is not
+    # known yet. The failure is an assertion, so it needs an unfiltered mark.
+    # A method mark replaces the class mark, including its delay and condition.
+    @pytest.mark.flaky(reruns=RERUNS, reruns_delay=5, condition=RERUN_ENABLED)
     def test_watchdog_reset(self):
         # Erase the bootloader to get "invalid header" output + test watchdog reset
         res = self.run_esptool("--after watchdog-reset erase-region 0x0 0x4000")
-        if arg_chip in [
-            "esp8266",
-            "esp32",
-            "esp32h2",
-            "esp32c6",
-            "esp32h4",
-            "esp32e22",
-        ]:
+        from esptool.targets import CHIP_DEFS
+
+        if not CHIP_DEFS[arg_chip].WATCHDOG_RESET_SUPPORTED:
             assert "Watchdog hard reset is not supported" in res
             assert "Hard resetting via RTS pin..." in res
         else:
@@ -2153,7 +2414,7 @@ class TestConfigFile(EsptoolTestCase):
         with self.ConfigFile(config_file_path, self.dummy_config):
             output = self.run_esptool("version")
             assert f"Loaded custom configuration from {config_file_path}" in output
-            assert "Ignoring unknown config file option" not in output
+            assert "Ignoring unknown config option" not in output
             assert "Ignoring invalid config file" not in output
 
         # Test invalid files are ignored
@@ -2172,11 +2433,11 @@ class TestConfigFile(EsptoolTestCase):
                 in output
             )
 
-        # Correct header, unknown option (or a typo)
+        # Correct header, unknown option (or a typo).
         faulty_config = "[esptool]\nconnect_attempts = 9\ntimoout = 2\nbits = 2"
         with self.ConfigFile(config_file_path, faulty_config):
             output = self.run_esptool("version")
-            assert "Ignoring unknown config file options: bits, timoout" in output
+            assert "Ignoring unknown config options: bits, timoout" in output
 
         # Test other config files (setup.cfg, tox.ini) are loaded
         config_file_path = os.path.join(os.getcwd(), "tox.ini")
@@ -2269,6 +2530,7 @@ class TestESPObjectOperations(EsptoolTestCase):
     @pytest.mark.quick_test
     @capture_stdout
     def test_attach_flash(self, fake_out):
+        wait_for_port(arg_port)
         with esptool.CHIP_DEFS[arg_chip](port=arg_port) as esp:
             # Try communicating with the flash chip without attaching it
             esp.connect()
@@ -2297,8 +2559,7 @@ class TestESPObjectOperations(EsptoolTestCase):
     @pytest.mark.quick_test
     @capture_stdout
     def test_stub_run(self, fake_out):
-        with esptool.CHIP_DEFS[arg_chip](port=arg_port) as esp:
-            esp.connect()
+        with self.connect_esp(port=arg_port, chip=arg_chip) as esp:
             esp = esp.run_stub()
             read_mac(esp)
             reset_chip(esp, "hard-reset")
@@ -2308,7 +2569,7 @@ class TestESPObjectOperations(EsptoolTestCase):
 
     @capture_stdout
     def test_flash_operations(self, fake_out):
-        with detect_chip(port=arg_port) as esp:  # Test with chip autodetection
+        with self.connect_esp(port=arg_port) as esp:  # Test with chip autodetection
             esp = esp.run_stub()
             try:
                 attach_flash(esp)
@@ -2322,7 +2583,10 @@ class TestESPObjectOperations(EsptoolTestCase):
                 read_flash(esp, 0x0, 0x10, "output.bin")
             finally:
                 reset_chip(esp, "hard-reset")
-                os.remove("output.bin")
+                # output.bin is missing when an earlier step failed, and the
+                # FileNotFoundError would replace that error.
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove("output.bin")
         output = fake_out.getvalue()
         assert "Stub flasher running" in output
         assert "Hash of data verified" in output
@@ -2373,7 +2637,7 @@ class TestESPObjectOperations(EsptoolTestCase):
 
             addr = 0x10000
             # Use API directly to flash old file first
-            with detect_chip(port=arg_port) as esp:
+            with self.connect_esp(port=arg_port) as esp:
                 esp = esp.run_stub()
                 try:
                     attach_flash(esp)
@@ -2399,7 +2663,7 @@ class TestESPObjectOperations(EsptoolTestCase):
                     reset_chip(esp, "hard-reset")
 
             # Test with no_diff_verify=True
-            with detect_chip(port=arg_port) as esp:
+            with self.connect_esp(port=arg_port) as esp:
                 esp = esp.run_stub()
                 try:
                     attach_flash(esp)
@@ -2427,43 +2691,79 @@ class TestESPObjectOperations(EsptoolTestCase):
             os.unlink(old_bin.name)
             os.unlink(new_bin.name)
 
+    @pytest.mark.quick_test
+    @capture_stdout
+    def test_connect_esp_change_baud(self, fake_out):
+        # connect_esp() opens the port at the ROM sync rate; the documented
+        # follow-up is to run the stub and then esp.change_baud() to raise the
+        # operational rate (ESP8266 ROM can't change baud, only the stub can).
+        with self.connect_esp(port=arg_port, chip=arg_chip) as esp:
+            esp = esp.run_stub()
+            esp.change_baud(460800)
+            assert esp.get_baud() == 460800
+            read_mac(esp)  # Confirm the link still works at the new rate
+            reset_chip(esp, "hard-reset")
+        output = fake_out.getvalue()
+        assert "Changing baud rate to 460800" in output
+        assert "MAC:" in output
+
 
 @pytest.mark.host_test
 class TestOldScripts:
+    def _run_old_script_help(self, script: str) -> str:
+        output = subprocess.check_output([script, "-h"], stderr=subprocess.STDOUT)
+        return output.decode("utf-8")
+
     def test_esptool_py(self):
-        output = subprocess.check_output(["esptool.py", "-h"])
-        decoded = output.decode("utf-8")
-        assert "esptool.py" in decoded
-        assert "DEPRECATED" in decoded
+        output = self._run_old_script_help("esptool.py")
+        assert "esptool.py" in output
+        assert "DEPRECATED" in output
 
     def test_espefuse_py(self):
-        output = subprocess.check_output(["espefuse.py", "-h"])
-        decoded = output.decode("utf-8")
-        assert "espefuse.py" in decoded
-        assert "DEPRECATED" in decoded
+        output = self._run_old_script_help("espefuse.py")
+        assert "espefuse.py" in output
+        assert "DEPRECATED" in output
 
     def test_espsecure_py(self):
-        output = subprocess.check_output(["espsecure.py", "-h"])
-        decoded = output.decode("utf-8")
-        assert "espsecure.py" in decoded
-        assert "DEPRECATED" in decoded
+        output = self._run_old_script_help("espsecure.py")
+        assert "espsecure.py" in output
+        assert "DEPRECATED" in output
 
     def test_esp_rfc2217_server_py(self):
-        output = subprocess.check_output(["esp_rfc2217_server.py", "-h"])
-        decoded = output.decode("utf-8")
-        assert "esp_rfc2217_server.py" in decoded
-        assert "DEPRECATED" in decoded
+        output = self._run_old_script_help("esp_rfc2217_server.py")
+        assert "esp_rfc2217_server.py" in output
+        assert "DEPRECATED" in output
 
 
 @pytest.mark.host_test
-class TestPortFilter(EsptoolTestCase):
+class TestDeprecatedAliases:
+    """The deprecated aliases must keep forwarding to their replacements so
+    downstream scripts don't break (no hardware required)."""
+
+    def test_connect_loop_forwards_to_connect_with_retries(self):
+        sentinel = object()
+        with patch("esptool.connect_with_retries", return_value=sentinel) as mocked:
+            result = esptool.connect_loop("port", 1, "esp32", 2, trace=True)
+        mocked.assert_called_once_with("port", 1, "esp32", 2, trace=True)
+        assert result is sentinel
+
+    def test_get_default_connected_device_forwards_to_connect_first_available(self):
+        sentinel = object()
+        with patch("esptool.connect_first_available", return_value=sentinel) as mocked:
+            result = esptool.get_default_connected_device(["port"], None, 2, 115200)
+        mocked.assert_called_once_with(["port"], None, 2, 115200)
+        assert result is sentinel
+
+
+@pytest.mark.host_test
+class TestPortFilter(EsptoolHelpers):
     def test_port_filter_name(self):
         """Test CLI with --port-filter non-existent name option"""
         output = self.run_esptool_error(
             "--port-filter name=NonExistentChip flash-id", port=None
         )
         # The command should fail due to no device found, not due to parsing error
-        assert "Option --port-filter argument key not recognized" not in output
+        assert "Unknown port filter key" not in output
         # Should fail with device connection error instead
         assert "Found 0 serial ports..." in output
 
@@ -2472,9 +2772,218 @@ class TestPortFilter(EsptoolTestCase):
         output = self.run_esptool_error(
             "--port-filter invalidkey=123 flash-id", port=None
         )
-        assert "Option --port-filter argument key not recognized" in output
+        assert "Unknown port filter key" in output
 
     def test_port_filter_missing_equal_sign(self):
         """Test CLI with missing equal sign in --port-filter option"""
         output = self.run_esptool_error("--port-filter name123 flash-id", port=None)
-        assert "Option --port-filter argument must consist of key=value." in output
+        assert "Expected key=value" in output
+
+
+@pytest.mark.host_test
+class TestSlipReaderRead:
+    """Host-level unit tests for ESPLoader.read() (no hardware required)."""
+
+    @staticmethod
+    def _make_esp():
+        """Return a bare ESPLoader whose only wired-up attribute is a stand-in
+        slip_reader generator.
+
+        ``read()`` only touches ``self._slip_reader``, so no port or hardware is
+        needed and the instance can be built without running ``__init__``.
+        """
+        esp = ESPLoader.__new__(ESPLoader)
+
+        def fake_slip_reader():
+            # Mirror the real slip_reader: it never returns, it only ever exits
+            # by raising. After the raise the generator is exhausted, so a
+            # subsequent next() would yield a bare StopIteration. The yield
+            # below is unreachable but makes this a generator function.
+            raise FatalError("No serial data received.")
+            yield  # unreachable; only present to make this a generator function
+
+        esp._slip_reader = fake_slip_reader()
+        return esp
+
+    def test_read_on_exhausted_slip_reader_raises_fatalerror(self):
+        """The first read() surfaces the generator's own FatalError; the second
+        read() (generator now exhausted) must also raise FatalError, not the
+        bare StopIteration that next() would otherwise produce.
+        """
+        esp = self._make_esp()
+
+        # First read(): propagates the generator's descriptive FatalError.
+        with pytest.raises(FatalError):
+            esp.read()
+
+        # Second read(): the generator is exhausted. Without the guard this
+        # would be a bare StopIteration; with it, an actionable FatalError.
+        with pytest.raises(FatalError):
+            esp.read()
+
+    def test_read_does_not_leak_stopiteration_through_generator(self):
+        """Calling the exhausted read() from inside a caller generator must
+        raise FatalError, proving the PEP 479 "RuntimeError: generator raised
+        StopIteration" is gone (this reproduces the exact CI failure).
+        """
+        esp = self._make_esp()
+
+        # Drain the reader so the next read() hits the exhausted generator.
+        with pytest.raises(FatalError):
+            esp.read()
+
+        def caller():
+            # If read() leaked a bare StopIteration, crossing this generator
+            # boundary would turn it into RuntimeError (PEP 479), not FatalError.
+            yield esp.read()
+
+        with pytest.raises(FatalError):
+            next(caller())
+
+    def test_run_stub_failure_links_troubleshooting_guide_once(self):
+        """When the stub never sends its OHAI greeting, run_stub() must raise a
+        FatalError that names the stub-start failure and links the
+        troubleshooting guide exactly once (the read() failure is chained, not
+        embedded into the message).
+        """
+        esp = self._make_esp()
+        # Drain the reader so the OHAI read inside run_stub() hits the exhausted
+        # generator, mirroring mem_finish() having swallowed the MEM_END timeout.
+        with pytest.raises(FatalError):
+            esp.read()
+
+        esp.CHIP_NAME = "ESP32"  # avoid the ESP32-S3 secure-boot branch
+        esp.sync_stub_detected = False
+        esp.STUB_CLASS = None
+        esp.mem_finish = MagicMock()  # upload is done; don't touch the port
+
+        stub = MagicMock()
+        stub.text = stub.data = None  # nothing to upload
+        stub.plugin_segments = []
+        stub.entry = 0
+
+        with pytest.raises(FatalError) as excinfo:
+            esp.run_stub(stub)
+
+        message = str(excinfo.value)
+        assert message.startswith("Failed to start stub flasher")
+        assert message.count(TROUBLESHOOTING_GUIDE_URL) == 1
+
+
+@pytest.mark.host_test
+class TestMissingUsbDescriptors(EsptoolHelpers):
+    """A pty is a real port that pySerial cannot resolve a VID/PID for, so it
+    exercises the fallback decision without any hardware or mocking."""
+
+    @pytest.fixture
+    def pty_port(self):
+        import pty
+
+        master_fd, slave_fd = pty.openpty()
+        yield os.ttyname(slave_fd)
+        os.close(master_fd)
+        os.close(slave_fd)
+
+    def _mocked_chip(self, chip, monkeypatch, vid_pid_result):
+        def lookup(_name):
+            if isinstance(vid_pid_result, Exception):
+                raise vid_pid_result
+            return vid_pid_result
+
+        monkeypatch.setattr("esptool.loader.get_port_vid_pid", lookup)
+        port = MagicMock()
+        port.name = "/dev/ttyUSB0"
+        port.port = "/dev/ttyUSB0"
+        return esptool.CHIP_DEFS[chip](port)
+
+    def _assert_rom_ram_capped_stub_uncapped(self, esp):
+        assert esp.use_usb_otg_block()
+        esp._post_connect()
+        assert esp.ESP_RAM_BLOCK == esp.USB_OTG_BLOCK_SIZE
+
+        stub = esp.STUB_CLASS(esp)
+        assert not stub.use_usb_otg_block()
+        assert stub.ESP_RAM_BLOCK == ESPLoader.ESP_RAM_BLOCK
+        assert stub.FLASH_WRITE_SIZE == 0x4000
+
+    @pytest.mark.skipif(os.name == "nt", reason="Needs a pty, Linux/MacOS only")
+    def test_usb_otg_capable_chip_lowers_rom_ram_block(self, pty_port):
+        with esptool.CHIP_DEFS["esp32s3"](pty_port) as esp:
+            assert esp.get_usb_vid_pid() == (None, None)
+            self._assert_rom_ram_capped_stub_uncapped(esp)
+
+    @pytest.mark.skipif(os.name == "nt", reason="Needs a pty, Linux/MacOS only")
+    def test_chip_without_usb_otg_keeps_block_size(self, pty_port):
+        with esptool.CHIP_DEFS["esp32c3"](pty_port) as esp:
+            assert esp.get_usb_vid_pid() == (None, None)
+            assert not esp.use_usb_otg_block()
+            esp._post_connect()
+            assert esp.ESP_RAM_BLOCK == ESPLoader.ESP_RAM_BLOCK
+
+    def test_usb_otg_chip_caps_rom_ram_only_without_descriptors(self, monkeypatch):
+        esp = self._mocked_chip(
+            "esp32s2",
+            monkeypatch,
+            PortVidPidNotFoundError("/dev/ttyUSB0 is not listed by pyserial"),
+        )
+        self._assert_rom_ram_capped_stub_uncapped(esp)
+
+    def test_detected_usb_otg_caps_rom_ram_only(self, monkeypatch):
+        chip = esptool.CHIP_DEFS["esp32s2"]
+        esp = self._mocked_chip(
+            "esp32s2",
+            monkeypatch,
+            (ESPLoader.ESPRESSIF_VID, chip.IMAGE_CHIP_ID),
+        )
+        self._assert_rom_ram_capped_stub_uncapped(esp)
+
+    def test_non_otg_chip_does_not_cap_block_size(self, monkeypatch):
+        esp = self._mocked_chip(
+            "esp32c3",
+            monkeypatch,
+            PortVidPidNotFoundError("/dev/ttyUSB0 is not listed by pyserial"),
+        )
+        assert not esp.use_usb_otg_block()
+        assert esp.ESP_RAM_BLOCK == ESPLoader.ESP_RAM_BLOCK
+
+
+@pytest.mark.skipif(
+    arg_chip != "esp32s3" or os.environ.get("ESPTOOL_TEST_USB_OTG") != "1",
+    reason="ESP32-S3 in USB-OTG mode only",
+)
+class TestMissingUsbDescriptorsUsbOtg(EsptoolTestCase):
+    """Flashing over USB-OTG has to work when the VID/PID cannot be resolved.
+
+    A board attached to the host always has USB descriptors, so the lookup
+    failure of a port exposed by a hypervisor or a socat bridge is emulated.
+    """
+
+    def test_write_flash_without_usb_descriptors(self, monkeypatch):
+        def no_vid_pid(port_name):
+            raise PortVidPidNotFoundError(f"{port_name!r} is not listed by pyserial")
+
+        monkeypatch.setattr("esptool.loader.get_port_vid_pid", no_vid_pid)
+        image = os.path.join(TEST_DIR, "images", "fifty_kb.bin")
+        with patch("sys.stdout", new=StringIO()) as fake_out:
+            esptool.main(
+                [
+                    "--port",
+                    arg_port,
+                    "--baud",
+                    str(arg_baud),
+                    "--after",
+                    "no-reset-stub",
+                    "write-flash",
+                    "0x0",
+                    image,
+                ]
+            )
+            output = fake_out.getvalue()
+        print(output)
+        sleep(0.5)  # Wait for the port to enumerate between tests
+
+        # USB-OTG is not detected; stub upload still uses the smaller RAM block.
+        assert "Failed to get VID/PID" in output
+        assert "Stub flasher running." in output
+        assert "Hash of data verified." in output
+        self.verify_readback(0, 50 * 1024, "images/fifty_kb.bin")

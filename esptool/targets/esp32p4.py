@@ -16,6 +16,14 @@ class ESP32P4ROM(ESP32ROM):
     CHIP_NAME = "ESP32-P4"
     IMAGE_CHIP_ID = 18
 
+    USB_OTG_SUPPORTED = True
+    USB_SERIAL_JTAG_SUPPORTED = True
+    WATCHDOG_RESET_SUPPORTED = True
+    SECURITY_INFO_SUPPORTED = True
+    CUSTOM_SPI_FLASH_PINS_SUPPORTED = False
+    FLASH_32BIT_ADDR_SUPPORTED = True
+    USES_MAGIC_VALUE = False
+
     IROM_MAP_START = 0x40000000
     IROM_MAP_END = 0x4C000000
     DROM_MAP_START = 0x40000000
@@ -38,8 +46,6 @@ class ESP32P4ROM(ESP32ROM):
     SPI_W0_OFFS = 0x58
 
     SPI_ADDR_REG_MSB = False
-
-    USES_MAGIC_VALUE = False
 
     EFUSE_RD_REG_BASE = EFUSE_BASE + 0x030  # BLOCK0 read base address
 
@@ -75,8 +81,6 @@ class ESP32P4ROM(ESP32ROM):
     PURPOSE_VAL_XTS_AES256_KEY_2 = 3
     PURPOSE_VAL_XTS_AES128_KEY = 4
 
-    USB_RAM_BLOCK = 0x800  # Max block size USB-OTG is used
-
     GPIO_STRAP_REG = 0x500E0038
     GPIO_STRAP_SPI_BOOT_MASK = 0x8  # Not download mode
     RTC_CNTL_OPTION1_REG = 0x50110008
@@ -95,6 +99,8 @@ class ESP32P4ROM(ESP32ROM):
     PMU_0P1A_TARGET0_0 = 0xFF << 23
     PMU_0P1A_FORCE_TIEH_SEL_0 = 1 << 7
     PMU_DATE_REG = DR_REG_PMU_BASE + 0x3FC
+    # Flash “force on” (XPD) control bits inside PMU_DATE_REG
+    PMU_DATE_FLASH_FORCE_ON = 0x3
 
     MEMORY_MAP = [
         [0x00000000, 0x00010000, "PADDING"],
@@ -240,11 +246,10 @@ class ESP32P4ROM(ESP32ROM):
         ESPLoader.change_baud(self, baud)
 
     def _post_connect(self):
-        if self.uses_usb_otg():
-            self.ESP_RAM_BLOCK = self.USB_RAM_BLOCK
-        if not self.sync_stub_detected:  # Don't run if stub is reused
-            self.disable_watchdogs()
+        super()._post_connect()
         if not self.secure_download_mode:
+            if not self.sync_stub_detected:  # Don't run if stub is reused
+                self.disable_watchdogs()
             self.power_on_flash()  # Needs to be powered on before attach_flash()
 
     def disable_watchdogs(self):
@@ -264,15 +269,6 @@ class ESP32P4ROM(ESP32ROM):
                 | self.RTC_CNTL_SWD_AUTO_FEED_EN,
             )
             self.write_reg(self.RTC_CNTL_SWD_WPROTECT_REG, 0)
-
-    def check_spi_connection(self, spi_connection):
-        if not set(spi_connection).issubset(set(range(0, 55))):
-            raise FatalError("SPI Pin numbers must be in the range 0-54.")
-        if any([v for v in spi_connection if v in [24, 25]]):
-            log.warning(
-                "GPIO pins 24 and 25 are used by USB-Serial/JTAG, "
-                "consider using other pins for SPI flash connection."
-            )
 
     def watchdog_reset(self):
         log.print("Hard resetting with a watchdog...")
@@ -296,14 +292,16 @@ class ESP32P4ROM(ESP32ROM):
             raise NotSupportedError(self, "Powering on flash in secure download mode")
 
         revision = self.get_chip_revision()
-        # Flash defaults off on ECO6/ECO7 after the 1.8 V → 3.3 V default change
+        # Flash defaults off on ECO6/ECO7/ECO8 after the 1.8 V → 3.3 V default change
         # (protects 1.8 V parts, board voltage must be set in eFuse). Other silicon
         # revisions do not need this sequence.
-        if revision not in [301, 302]:
+        if revision < 301:
             return
 
         # On ECO7, also skip when DOWNLOAD_MODE_XPD_ON is programmed: ROM already
         # asserts flash XPD in download mode, so esptool must not run this path.
+        # On ECO8, the issue caused by asserts flash XPD twice is resolved, so no
+        # need to skip
         if revision == 302 and (
             self.read_reg(self.EFUSE_RD_REPEAT_DATA1_REG)
             & self.EFUSE_DOWNLOAD_MODE_XPD_ON_MASK
@@ -315,9 +313,12 @@ class ESP32P4ROM(ESP32ROM):
             # path. That path is not safe to run twice while flash is already on,
             # so the second attach/download can fail.
             #
-            # Clear PMU_DATE_REG so the “flash force on” state from the power-up
-            # sequence is released before the loader proceeds to SPI flash attach.
-            self.write_reg(self.PMU_DATE_REG, 0)
+            # Clear the flash force-on bits in PMU_DATE_REG so the “flash force on”
+            # state from the power-up sequence is released before the loader
+            # proceeds to SPI flash attach. Leave the rest of the register intact.
+            date = self.read_reg(self.PMU_DATE_REG)
+            if (date & self.PMU_DATE_FLASH_FORCE_ON) == self.PMU_DATE_FLASH_FORCE_ON:
+                self.write_reg(self.PMU_DATE_REG, date & ~self.PMU_DATE_FLASH_FORCE_ON)
             return
 
         # Power up pad group
@@ -334,7 +335,10 @@ class ESP32P4ROM(ESP32ROM):
             self.read_reg(self.PMU_EXT_LDO_P0_0P1A_REG)
             | self.PMU_0P1A_FORCE_TIEH_SEL_0,
         )
-        self.write_reg(self.PMU_DATE_REG, self.read_reg(self.PMU_DATE_REG) | (3 << 0))
+        self.write_reg(
+            self.PMU_DATE_REG,
+            self.read_reg(self.PMU_DATE_REG) | self.PMU_DATE_FLASH_FORCE_ON,
+        )
         sleep(0.00005)
         self.write_reg(
             self.PMU_EXT_LDO_P0_0P1A_ANA_REG,
@@ -360,12 +364,6 @@ class ESP32P4ROM(ESP32ROM):
 
 class ESP32P4StubLoader(StubMixin, ESP32P4ROM):
     """Stub loader for ESP32-P4, runs on top of ROM."""
-
-    def __init__(self, rom_loader):
-        super().__init__(rom_loader)  # Initialize the mixin
-        if rom_loader.uses_usb_otg():
-            self.ESP_RAM_BLOCK = self.USB_RAM_BLOCK
-            self.FLASH_WRITE_SIZE = self.USB_RAM_BLOCK
 
     def stub_json_name(self):
         if self.get_chip_revision() < 300:
